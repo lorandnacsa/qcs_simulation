@@ -1,6 +1,6 @@
 """Measurement observables, expectation values, and clock skew estimators."""
 
-from typing import Dict, Tuple, Union
+from typing import Dict, Optional, Tuple, Union
 import numpy as np
 
 # Mapping of node names to classical bit index (and qubit index)
@@ -40,6 +40,7 @@ def _get_bit_for_qubit(bitstring: str, qubit_idx: int) -> int:
 def compute_node_expectations_from_counts(
     counts: Dict[str, int],
     nodes: Tuple[str, ...] = ("Bob", "Charlie", "Dave"),
+    effective_shots: Optional[Dict[str, int]] = None,
 ) -> Dict[str, Tuple[float, float]]:
     """Compute single-qubit expectation values <X_i> and standard errors from shot counts.
 
@@ -50,6 +51,8 @@ def compute_node_expectations_from_counts(
     Args:
         counts: Qiskit Aer measurement counts dict (e.g. {'0010': 450, ...}).
         nodes: Tuple of node names to evaluate.
+        effective_shots: Optional dictionary of effective heralded shot counts per node
+            accounting for distance-dependent fiber attenuation and detector efficiency.
 
     Returns:
         Dict mapping node name to (mean_expectation, standard_error).
@@ -70,7 +73,9 @@ def compute_node_expectations_from_counts(
         exp_val = weighted_sum / total_shots
         # Variance = 1 - <X>^2 for Pauli eigenvalues ±1
         variance = max(0.0, 1.0 - exp_val**2)
-        std_err = np.sqrt(variance / total_shots)
+        shots_for_err = effective_shots.get(node, total_shots) if effective_shots else total_shots
+        shots_for_err = max(1, shots_for_err)
+        std_err = np.sqrt(variance / shots_for_err)
         results[node] = (float(exp_val), float(std_err))
 
     return results
@@ -161,60 +166,110 @@ def extract_clock_skew_from_oscillation(
     omega: float,
     node: str = "Bob",
     initial_phase_guess: float = 0.0,
+    fit_frequency: bool = False,
 ) -> Dict[str, float]:
     """Fit local expectation values f(t) = A * cos(omega * t - phi) and extract clock skew Δt = phi / omega.
 
     Preserves the correct sign of amplitude (+1/3 for Bob, -2/3 for Charlie/Dave)
-    to eliminate the +/- pi phase ambiguity.
+    to eliminate the +/- pi phase ambiguity. If fit_frequency is True, simultaneously
+    fits the local carrier frequency omega_local to estimate frequency detuning.
 
     Args:
         times: Array of precession durations (seconds).
         exp_vals: Array of measured expectation values <X>.
-        omega: Angular frequency (rad/s).
+        omega: Nominal angular frequency (rad/s).
         node: Node name ('Bob', 'Charlie', or 'Dave').
         initial_phase_guess: Starting guess for phase parameter.
+        fit_frequency: Whether to fit local oscillator frequency alongside phase.
 
     Returns:
-        Dict with 'fitted_amplitude', 'fitted_phase_rad', 'estimated_skew_s', 'rmse'.
+        Dict with 'fitted_amplitude', 'fitted_phase_rad', 'estimated_skew_s', 'rmse',
+        and optionally 'fitted_omega', 'delta_omega', 'fractional_offset'.
     """
     from scipy.optimize import curve_fit
 
     times = np.asarray(times, dtype=float)
     exp_vals = np.asarray(exp_vals, dtype=float)
     expected_amp = THEORETICAL_AMPLITUDES.get(node, 1.0 / 3.0)
+    # Wrap initial guess into [-pi, pi] to ensure it stays within fit bounds
+    wrapped_guess = float((initial_phase_guess + np.pi) % (2.0 * np.pi) - np.pi)
 
-    def model_fn(t, A, phi):
-        return A * np.cos(omega * t - phi)
+    if fit_frequency:
+        def model_fn(t, A, w, phi):
+            return A * np.cos(w * t - phi)
 
-    if expected_amp > 0:
-        bounds = ([0.05, -np.pi], [1.0, np.pi])
-        p0 = [expected_amp, initial_phase_guess]
+        if expected_amp > 0:
+            bounds = ([0.05, 0.5 * omega, -np.pi], [1.0, 1.5 * omega, np.pi])
+            p0 = [expected_amp, omega, wrapped_guess]
+        else:
+            bounds = ([-1.0, 0.5 * omega, -np.pi], [-0.05, 1.5 * omega, np.pi])
+            p0 = [expected_amp, omega, wrapped_guess]
+
+        try:
+            popt, _ = curve_fit(model_fn, times, exp_vals, p0=p0, bounds=bounds, maxfev=10000)
+            fit_amp, fit_omega, fit_phi = float(popt[0]), float(popt[1]), float(popt[2])
+            fitted_curve = model_fn(times, fit_amp, fit_omega, fit_phi)
+            rmse = float(np.sqrt(np.mean((exp_vals - fitted_curve) ** 2)))
+            cycle_k = round((initial_phase_guess - fit_phi) / (2.0 * np.pi))
+            unwrapped_phi = fit_phi + 2.0 * np.pi * cycle_k
+            estimated_skew = float(unwrapped_phi / fit_omega)
+            return {
+                "node": node,
+                "fitted_amplitude": fit_amp,
+                "fitted_omega": fit_omega,
+                "delta_omega": float(fit_omega - omega),
+                "fractional_offset": float((fit_omega - omega) / omega),
+                "fitted_phase_rad": fit_phi,
+                "estimated_skew_s": estimated_skew,
+                "rmse": rmse,
+            }
+        except Exception as e:
+            return {
+                "node": node,
+                "fitted_amplitude": expected_amp,
+                "fitted_omega": omega,
+                "delta_omega": 0.0,
+                "fractional_offset": 0.0,
+                "fitted_phase_rad": 0.0,
+                "estimated_skew_s": 0.0,
+                "rmse": float(np.std(exp_vals)),
+                "error": str(e),
+            }
     else:
-        bounds = ([-1.0, -np.pi], [-0.05, np.pi])
-        p0 = [expected_amp, initial_phase_guess]
+        def model_fn(t, A, phi):
+            return A * np.cos(omega * t - phi)
 
-    try:
-        popt, _ = curve_fit(model_fn, times, exp_vals, p0=p0, bounds=bounds, maxfev=10000)
-        fit_amp, fit_phi = float(popt[0]), float(popt[1])
-        fitted_curve = model_fn(times, fit_amp, fit_phi)
-        rmse = float(np.sqrt(np.mean((exp_vals - fitted_curve) ** 2)))
-        estimated_skew = float(fit_phi / omega)
-        return {
-            "node": node,
-            "fitted_amplitude": fit_amp,
-            "fitted_phase_rad": fit_phi,
-            "estimated_skew_s": estimated_skew,
-            "rmse": rmse,
-        }
-    except Exception as e:
-        return {
-            "node": node,
-            "fitted_amplitude": expected_amp,
-            "fitted_phase_rad": 0.0,
-            "estimated_skew_s": 0.0,
-            "rmse": float(np.std(exp_vals)),
-            "error": str(e),
-        }
+        if expected_amp > 0:
+            bounds = ([0.05, -np.pi], [1.0, np.pi])
+            p0 = [expected_amp, wrapped_guess]
+        else:
+            bounds = ([-1.0, -np.pi], [-0.05, np.pi])
+            p0 = [expected_amp, wrapped_guess]
+
+        try:
+            popt, _ = curve_fit(model_fn, times, exp_vals, p0=p0, bounds=bounds, maxfev=10000)
+            fit_amp, fit_phi = float(popt[0]), float(popt[1])
+            fitted_curve = model_fn(times, fit_amp, fit_phi)
+            rmse = float(np.sqrt(np.mean((exp_vals - fitted_curve) ** 2)))
+            cycle_k = round((initial_phase_guess - fit_phi) / (2.0 * np.pi))
+            unwrapped_phi = fit_phi + 2.0 * np.pi * cycle_k
+            estimated_skew = float(unwrapped_phi / omega)
+            return {
+                "node": node,
+                "fitted_amplitude": fit_amp,
+                "fitted_phase_rad": fit_phi,
+                "estimated_skew_s": estimated_skew,
+                "rmse": rmse,
+            }
+        except Exception as e:
+            return {
+                "node": node,
+                "fitted_amplitude": expected_amp,
+                "fitted_phase_rad": 0.0,
+                "estimated_skew_s": 0.0,
+                "rmse": float(np.std(exp_vals)),
+                "error": str(e),
+            }
 
 
 def compute_normalized_qcs_signal(

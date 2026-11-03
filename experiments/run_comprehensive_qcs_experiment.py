@@ -233,29 +233,34 @@ def main() -> None:
         unit_scale = 1e9
 
     print(f"\n1. ABSOLUTE RECOVERY AGAINST ALICE (Includes Remnant Preskill Phase 2ε):")
-    print(f"  {'Node':8s}  {f'True Skew θ ({unit_name})':>17s}  {f'Apparent ({unit_name})':>15s}  {f'Calibrated θ̂ ({unit_name})':>18s}  {'Error (ps)':>12s}  {'Fit RMSE':>10s}")
-    print("  " + "-" * 76)
+    print(f"  {'Node':8s}  {'Dist (km)':>9s}  {f'True θ ({unit_name})':>14s}  {f'Apparent ({unit_name})':>15s}  {f'Calibrated θ̂ ({unit_name})':>18s}  {'Error (ps)':>12s}  {'Visibility':>11s}  {'Fit RMSE':>10s}")
+    print("  " + "-" * 105)
 
-    # Theoretical timing uncertainty bound from Oujaa et al. Eq. (9)
-    theoretical_dt_s = preskill_error_bound(n_shots=args.shots, fidelity=F_super, omega=OMEGA)
-    theoretical_dt_ps = theoretical_dt_s * 1e12
+    distances = {"Bob": 10.0, "Charlie": 20.0, "Dave": 15.0}
 
     for node in ["Bob", "Charlie", "Dave"]:
         inj_s = clock_params[node]["offset"]
         apparent_s = extracted_metrics[node]["estimated_skew_s"]  # contains θ + 2ε/ω
         calibrated_s = apparent_s - preskill_time_shift_s        # subtracts nominal 2ε/ω
         err_ps = (calibrated_s - inj_s) * 1e12
+        fit_amp = extracted_metrics[node]["fitted_amplitude"]
+        th_amp = THEORETICAL_AMPLITUDES[node]
+        visibility = abs(fit_amp / th_amp)
 
         print(
             f"  {node:8s}  "
-            f"{inj_s * unit_scale:>17.3f}  "
+            f"{distances[node]:>9.1f}  "
+            f"{inj_s * unit_scale:>14.3f}  "
             f"{apparent_s * unit_scale:>15.3f}  "
             f"{calibrated_s * unit_scale:>18.3f}  "
             f"{err_ps:>12.3f}  "
+            f"{visibility:>11.4f}  "
             f"{extracted_metrics[node]['rmse']:>10.4f}"
         )
 
-    print(f"\n  Theoretical error bound (Oujaa et al. Eq. 9): δt_theory = {theoretical_dt_ps:.3f} ps")
+    theoretical_dt_s = preskill_error_bound(n_shots=args.shots, fidelity=F_super, omega=OMEGA)
+    theoretical_dt_ps = theoretical_dt_s * 1e12
+    print(f"\n  Theoretical baseline error bound (Oujaa et al. Eq. 9): δt_theory = {theoretical_dt_ps:.3f} ps")
 
     print("\n2. RELATIVE SYNCHRONIZATION BETWEEN RECEIVERS (Preskill Phase Cancels Exactly):")
     print(f"  {'Receiver Pair':15s}  {f'True Δθ ({unit_name})':>14s}  {f'Estimated Δθ̂ ({unit_name})':>18s}  {'Relative Error (ps)':>20s}")

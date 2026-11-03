@@ -13,6 +13,7 @@ def build_qcs_circuit(
     alice_outcome: Optional[int] = None,
     measure_receivers: bool = True,
     measure_alice: bool = True,
+    include_channel_step: bool = True,
 ) -> QuantumCircuit:
     """Construct the 4-party QCS quantum circuit.
 
@@ -24,11 +25,12 @@ def build_qcs_circuit(
 
     Protocol flow:
         1. Initialize 4 qubits in the |ψ0⟩ supersinglet state.
-        2. Optional Preskill phase injection Rz(2*epsilon) on Alice (uncalibrated frame).
-        3. Alice measures in the X basis (H + Measure).
-        4. Conditional Z correction applied to receivers based on Alice outcome.
-        5. Receivers undergo free precession under local Hamiltonians H_i = (ħω/2) Z_i.
-        6. Receivers measure in the X basis (H + Measure).
+        2. Optical fiber transit step (single-pass channel marker for receivers).
+        3. Optional Preskill phase injection Rz(2*epsilon) on Alice (uncalibrated frame).
+        4. Alice measures in the X basis (H + Measure).
+        5. Conditional Z correction applied to receivers based on Alice outcome.
+        6. Receivers undergo free precession under local Hamiltonians H_i = (ħω/2) Z_i.
+        7. Receivers measure in the X basis (H + Measure).
 
     Args:
         times: Precession durations for [Bob, Charlie, Dave] as a list of 3 floats,
@@ -39,6 +41,8 @@ def build_qcs_circuit(
             If None (default), dynamic if_test is used based on Alice measurement.
         measure_receivers: Whether to add Hadamard and measurement gates on receivers.
         measure_alice: Whether to measure Alice in the X basis.
+        include_channel_step: Whether to insert identity channel markers for receivers
+            to undergo single-pass fiber transit noise.
 
     Returns:
         QuantumCircuit: Constructed Qiskit circuit.
@@ -70,6 +74,11 @@ def build_qcs_circuit(
     # 1. State preparation in total-spin singlet
     psi = four_qubit_supersinglet_vector()
     qc.initialize(psi, qr)
+
+    # 1b. Single-pass optical fiber transit and memory interface (receiver qubits)
+    if include_channel_step:
+        for q_idx in [1, 2, 3]:
+            qc.id(qr[q_idx])
 
     # 2. Controlled Preskill phase injection (uncalibrated reference frame)
     if epsilon != 0.0:

@@ -10,7 +10,7 @@ from sequence.kernel.process import Process
 
 from qcs_simulation.network.topology import QCSTopology
 from qcs_simulation.core.circuit import build_qcs_circuit
-from qcs_simulation.core.noise import build_aer_noise_model
+from qcs_simulation.core.noise import build_aer_noise_model, compute_overall_link_efficiency
 from qcs_simulation.core.measurement import compute_node_expectations_from_counts
 
 
@@ -150,7 +150,16 @@ class QCSProtocol:
         # 9. Execute on AerSimulator
         res = sim.run(qc, shots=self.shots_per_round).result()
         counts = res.get_counts()
-        expectations = compute_node_expectations_from_counts(counts)
+
+        # Compute realistic heralded shot statistics based on link distance
+        cfg = self.topology.config
+        eff_shots = {}
+        for r_name in ["Bob", "Charlie", "Dave"]:
+            dist_km = cfg.channel_lengths_km.get(r_name, 10.0) if hasattr(cfg, "channel_lengths_km") else 10.0
+            eta = compute_overall_link_efficiency(dist_km)
+            eff_shots[r_name] = max(10, int(self.shots_per_round * eta))
+
+        expectations = compute_node_expectations_from_counts(counts, effective_shots=eff_shots)
 
         round_record = {
             "round_id": round_id,
@@ -158,6 +167,7 @@ class QCSProtocol:
             "true_precessions_s": true_precessions_s,
             "target_local_times": target_local_times,
             "expectations": expectations,
+            "effective_shots": eff_shots,
             "counts": counts,
         }
         self.results_by_round[round_id] = round_record
