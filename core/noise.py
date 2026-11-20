@@ -1,6 +1,6 @@
 """Noise models for QCS simulation using Qiskit Aer with realistic fiber network physics."""
 
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from typing import Dict, Optional, Tuple, Union
 import numpy as np
 from qiskit_aer.noise import (
@@ -11,13 +11,8 @@ from qiskit_aer.noise import (
     thermal_relaxation_error,
 )
 
-# Mapping of QCS network node names to qubit indices in the quantum register
-NODE_QUBIT_MAP = {
-    "Alice": 0,
-    "Bob": 1,
-    "Charlie": 2,
-    "Dave": 3,
-}
+# Mapping of node names to qubit indices (single source of truth: core.measurement)
+from qcs_simulation.core.measurement import NODE_INDEX_MAP as NODE_QUBIT_MAP  # noqa: E402
 
 
 @dataclass
@@ -40,6 +35,16 @@ class FiberLinkNoiseParams:
     transduction_efficiency: float = 0.80
     detector_efficiency: float = 0.90
     dark_count_rate: float = 1e-5
+
+
+# Link presets. "uncompensated": passive fibre, 40 km phase-dephasing length (original
+# project default). "stabilized": active polarisation/phase compensation as in deployed
+# entanglement-distribution testbeds (raw pair fidelity ~0.95-0.98 over tens of km).
+LINK_PRESETS = {
+    "uncompensated": FiberLinkNoiseParams(),
+    "stabilized": FiberLinkNoiseParams(dephasing_length_km=400.0, depolarizing_rate_per_km=0.0002,
+                                       transduction_fidelity=0.99),
+}
 
 
 def compute_fiber_transmission(
@@ -90,7 +95,10 @@ def build_fiber_transit_error(
         1. Fiber phase dephasing (Pauli-Z dephasing channel) from acoustic/thermal optical path variations.
         2. Fiber polarization mode dispersion (PMD) depolarization.
         3. Quantum memory interface insertion infidelity (photonic to matter qubit transduction).
-        4. Detector dark count mixed state contribution.
+
+    Detector dark counts are NOT a quantum channel: they are handled per shot in the
+    detection model (`core.measurement.apply_detection_model`), where a dark click yields a
+    uniformly random bit on an otherwise lost shot.
 
     Args:
         distance_km: Physical fiber distance in kilometers.
@@ -117,11 +125,64 @@ def build_fiber_transit_error(
     p_insert = (4.0 / 3.0) * max(0.0, 1.0 - params.transduction_fidelity)
     p_insert = float(np.clip(p_insert, 0.0, 0.75))
 
-    # Combine depolarizing terms
-    p_total_depol = min(0.75, p_depol + p_insert + params.dark_count_rate)
+    # Combine depolarizing terms (independent channels compose to 1-(1-p1)(1-p2))
+    p_total_depol = min(0.75, 1.0 - (1.0 - p_depol) * (1.0 - p_insert))
     err_depol = depolarizing_error(p_total_depol, 1)
 
     return err_z.compose(err_depol)
+
+
+def build_gate_error(p: float):
+    """Single-qubit depolarizing channel applied after each local gate (None if p <= 0)."""
+    return depolarizing_error(p, 1) if p > 0.0 else None
+
+
+@dataclass
+class QCSNoiseSpec:
+    """Physical noise configuration consumed by `build_qcs_circuit` and the detection model.
+
+    Channels are inserted *explicitly* in the circuit at the point where they physically
+    act (fibre transit before Alice's measurement, memory dwell before the receiver's
+    measurement, depolarisation after each local gate). Loss, dark counts and readout
+    error are applied per shot in post-processing.
+
+    Attributes:
+        fiber_lengths_km: Receiver -> fibre length the receiver's qubit travels (km).
+            Use 0 / omit when the resource was prepared in advance (stored in memory).
+        wait_times_s: Receiver -> memory dwell time before measurement (s).
+        link_params: Fibre / transduction / detector parameters.
+        t1, t2: Memory relaxation times (s).
+        gate_error: Single-qubit depolarizing probability per local gate.
+        readout_error: (P(0->1), P(1->0)).
+        include_loss: Whether to herald shots with the link efficiency (photon loss).
+    """
+    fiber_lengths_km: Dict[str, float] = field(default_factory=dict)
+    wait_times_s: Dict[str, float] = field(default_factory=dict)
+    link_params: FiberLinkNoiseParams = field(default_factory=FiberLinkNoiseParams)
+    t1: float = 1.0
+    t2: float = 0.1
+    gate_error: float = 0.0
+    readout_error: Optional[Tuple[float, float]] = None
+    include_loss: bool = True
+
+    def transit_error(self, node: str):
+        return build_fiber_transit_error(self.fiber_lengths_km.get(node, 0.0), self.link_params)
+
+    def dwell_error(self, node: str):
+        return build_memory_dwell_error(self.wait_times_s.get(node, 0.0), t1=self.t1, t2=self.t2)
+
+    def efficiencies(self, nodes) -> Dict[str, float]:
+        """Per-node heralding efficiency eta_n = eta_fiber * eta_transduction * eta_detector."""
+        if not self.include_loss:
+            return {n: 1.0 for n in nodes}
+        p = self.link_params
+        out = {}
+        for n in nodes:
+            length = self.fiber_lengths_km.get(n, 0.0)
+            eta_f = compute_fiber_transmission(length, p) if length > 0 else 1.0
+            eta_t = p.transduction_efficiency if length > 0 else 1.0
+            out[n] = eta_f * eta_t * p.detector_efficiency
+        return out
 
 
 def build_memory_dwell_error(wait_time: float, t1: float = 1.0, t2: float = 0.1):
@@ -146,7 +207,7 @@ def build_thermal_relaxation_error(t1: float, t2: float, wait_time: float):
     return build_memory_dwell_error(wait_time=wait_time, t1=t1, t2=t2)
 
 
-def build_realistic_network_noise_model(
+def build_realistic_network_noise_model(  # legacy: noise attached to 'id' markers
     fiber_lengths_km: Dict[str, float],
     wait_times: Optional[Dict[str, float]] = None,
     link_params: Optional[FiberLinkNoiseParams] = None,
@@ -155,7 +216,13 @@ def build_realistic_network_noise_model(
     gate_depolarizing_error: float = 1e-3,
     readout_error_rates: Optional[Tuple[float, float]] = (0.01, 0.02),
 ) -> NoiseModel:
-    """Build a comprehensive, physically accurate Qiskit Aer NoiseModel for the QCS network.
+    """DEPRECATED (legacy): attaches link noise to 'id' gates.
+
+    `build_qcs_circuit` no longer emits 'id' markers; channels are inserted explicitly via
+    `QCSNoiseSpec`. This NoiseModel therefore only contributes its gate and readout errors to
+    current circuits. Kept for backwards compatibility.
+
+    Build a Qiskit Aer NoiseModel for the QCS network.
 
     Features:
         1. Single-pass fiber transit error (dephasing + PMD + transduction) attached to 'id'
@@ -231,7 +298,7 @@ def build_aer_noise_model(
     gate_depolarizing_error: float = 0.0,
     readout_error_rates: Optional[Tuple[float, float]] = None,
 ) -> NoiseModel:
-    """Build a Qiskit Aer NoiseModel parameterized by SeQUeNCe timings and fiber links."""
+    """DEPRECATED (legacy, see build_realistic_network_noise_model): use QCSNoiseSpec instead."""
     lengths = fiber_lengths_km or {"Bob": 10.0, "Charlie": 20.0, "Dave": 15.0}
     link_params = FiberLinkNoiseParams(depolarizing_rate_per_km=depolarizing_rate_per_km)
     return build_realistic_network_noise_model(

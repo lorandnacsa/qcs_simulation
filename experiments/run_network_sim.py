@@ -7,7 +7,18 @@ physical parameters:
   - Fiber channel propagation: 10 km (Bob), 20 km (Charlie), 15 km (Dave)
   - Quantum memory storage during channel flight (T1 = 1.0 s, T2 = 100 ms)
   - Realistic clock skews (nanoseconds), frequency drifts (ppm), and jitter (ps)
-  - Inversion and recovery of clock offsets to picosecond accuracy
+  - Recovery of clock offsets (modulo one clock period T0) from single-node cosine fits
+
+Accuracy: delta_t = delta_phi / omega. With M_tot heralded copies a single-node fit reaches
+delta_phi ~ sqrt(2 / ((V A_n)^2 M_tot)); at 10 MHz (1/omega = 15.9 ns) and the default
+25 x 4096 copies this is a few hundred ps, not ps. Picosecond-level timing needs a GHz /
+optical clock transition (the paper's ~10 ps estimate is for Cs) or far more copies.
+
+NOTE: this script uses the `direct` resource: |S_4> distributed from Alice in ONE shared phase
+convention, without purification. That is the phase-assumption-DEPENDENT setting the paper
+sets out to remove; it isolates the network/clock/noise mechanics. The paper's protocol
+(purification in local frames + distillation, `prepared` resource) is used by
+run_comprehensive_qcs_experiment.py and run_realistic_network_campaign.py.
 
 Usage:
     PYTHONPATH=/workspace python qcs_simulation/experiments/run_network_sim.py --mode physical
@@ -16,6 +27,7 @@ Usage:
 
 import argparse
 import sys
+from dataclasses import replace
 from pathlib import Path
 
 import matplotlib
@@ -33,14 +45,18 @@ from qcs_simulation.utils.config import (
     QCSConfig,
     get_physical_metrology_config,
 )
-from qcs_simulation.utils.io import save_raw_row
+from qcs_simulation.utils.io import reset_csv, save_raw_row
 from qcs_simulation.network.topology import build_qcs_star_topology
 from qcs_simulation.network.protocol import QCSProtocol
 from qcs_simulation.core.measurement import (
     extract_clock_skew_from_oscillation,
     THEORETICAL_AMPLITUDES,
 )
-from qcs_simulation.core.analysis import compute_allan_deviation
+from qcs_simulation.core.analysis import preskill_error_bound, single_node_phase_error
+
+# Memory coherence of the physical mode expressed in clock periods (10 MHz reference):
+# T1 = 1 s = 1e7 periods, T2 = 0.1 s = 1e6 periods.
+REFERENCE_FREQ_HZ = 10e6
 
 
 # --- CLI Interface ---
@@ -59,123 +75,6 @@ def parse_args() -> argparse.Namespace:
     p.add_argument("--study", choices=["snapshot", "tracking", "all"], default="snapshot",
                    help="Experiment mode: 'snapshot' (single period), 'tracking' (Allan deviation), or 'all'")
     return p.parse_args()
-
-
-def run_continuous_tracking_allan_study(
-    cfg,
-    shots: int = 2048,
-    num_epochs: int = 50,
-    epoch_interval_s: float = 1e-3,
-) -> None:
-    """Simulate continuous multi-epoch clock tracking and compute overlapping Allan deviation
-    comparing free-running drift, classical packet sync, and QCS disciplined clocks.
-
-    Args:
-        cfg: Configuration instance.
-        shots: Measurement shots per epoch.
-        num_epochs: Number of successive synchronization cycles.
-        epoch_interval_s: Duration between synchronization epochs (seconds).
-    """
-    print("\n" + "=" * 75)
-    print("  CONTINUOUS MULTI-EPOCH CLOCK TRACKING & ALLAN DEVIATION STUDY")
-    print("=" * 75)
-    print(f"  Epochs              : {num_epochs} cycles")
-    print(f"  Epoch interval τ0   : {epoch_interval_s * 1e3:.1f} ms (Sampling rate: {1.0/epoch_interval_s:.0f} Hz)")
-    print(f"  Shots per cycle     : {shots}")
-    print("  " + "-" * 75)
-
-    OMEGA = cfg.omega
-    node = "Bob"
-    # Ground truth oscillator drift (+1.5 ppm) and random jitter
-    drift_rate = 1.5e-6
-    initial_offset = 15e-9
-
-    time_grid = np.arange(num_epochs) * epoch_interval_s
-
-    # 1. Free-running oscillator error series (accumulating drift + jitter)
-    rng = np.random.default_rng(42)
-    free_running_errors = initial_offset + drift_rate * time_grid + rng.normal(0, 15e-12, size=num_epochs)
-
-    # 2. Classical packet-based sync (subject to fiber asymmetry and flight jitter ~ 200 ps)
-    classical_errors = rng.normal(0, 200e-12, size=num_epochs)
-
-    # 3. QCS tracking: run discrete rounds across epochs and evaluate disciplined residual
-    qcs_residuals = []
-    times_local = np.linspace(0, 2 * np.pi / OMEGA, 12)
-
-    for epoch_idx in range(num_epochs):
-        true_skew = free_running_errors[epoch_idx]
-        clock_params = {
-            "Bob": {"offset": true_skew, "drift": 0.0, "jitter_std": 5e-12},
-            "Charlie": {"offset": -25e-9, "drift": 0.0, "jitter_std": 5e-12},
-            "Dave": {"offset": 8e-9, "drift": 0.0, "jitter_std": 5e-12},
-        }
-
-        # Simulated QCS measurement for this epoch
-        all_vals = []
-        for t in times_local:
-            tl = Timeline()
-            topo = build_qcs_star_topology(tl, config=cfg, clock_params=clock_params)
-            tl.init()
-            protocol = QCSProtocol(topo, shots_per_round=shots, omega=OMEGA)
-            res = protocol.run_round(
-                round_id=epoch_idx,
-                target_local_times={"Bob": float(t), "Charlie": float(t), "Dave": float(t)},
-                apply_noise=True,
-            )
-            all_vals.append(res["expectations"][node][0])
-
-        fit_res = extract_clock_skew_from_oscillation(
-            times=times_local,
-            exp_vals=np.array(all_vals),
-            omega=OMEGA,
-            node=node,
-            initial_phase_guess=OMEGA * true_skew,
-        )
-        estimated_skew = fit_res["estimated_skew_s"]
-        # Closed-loop disciplined residual: true offset minus estimated correction
-        disciplined_residual = true_skew - estimated_skew
-        qcs_residuals.append(disciplined_residual)
-
-        if (epoch_idx + 1) % 10 == 0 or epoch_idx == 0:
-            print(f"  Epoch {epoch_idx+1:2d}/{num_epochs:2d} | True: {true_skew*1e9:6.3f} ns  Est: {estimated_skew*1e9:6.3f} ns  Residual: {disciplined_residual*1e12:+6.2f} ps")
-
-    qcs_residuals = np.array(qcs_residuals)
-
-    # Compute Overlapping Allan Deviation
-    sampling_rate = 1.0 / epoch_interval_s
-    taus_free, adev_free = compute_allan_deviation(free_running_errors, sampling_rate=sampling_rate)
-    taus_class, adev_class = compute_allan_deviation(classical_errors, sampling_rate=sampling_rate)
-    taus_qcs, adev_qcs = compute_allan_deviation(qcs_residuals, sampling_rate=sampling_rate)
-
-    # Plot Allan deviation comparison
-    fig, (ax1, ax2) = plt.subplots(1, 2, figsize=(14, 5.5))
-
-    # Panel 1: Time series
-    t_ms = time_grid * 1e3
-    ax1.plot(t_ms, free_running_errors * 1e9, label="Free-Running (1.5 ppm drift)", color="tab:red", alpha=0.8)
-    ax1.plot(t_ms, classical_errors * 1e9, label="Classical Packet Sync (±200 ps)", color="tab:orange", alpha=0.8)
-    ax1.plot(t_ms, qcs_residuals * 1e9, label="QCS Disciplined Clock", color="tab:blue", linewidth=1.5)
-    ax1.set_xlabel("Time (ms)", fontsize=11)
-    ax1.set_ylabel("Clock Timing Error (ns)", fontsize=11)
-    ax1.set_title("(a) Clock Synchronization Time Series over 50 ms", fontsize=12)
-    ax1.grid(True, alpha=0.3)
-    ax1.legend(fontsize=9)
-
-    # Panel 2: Allan deviation
-    ax2.loglog(taus_free, adev_free, "o--", color="tab:red", label="Free-Running Oscillator")
-    ax2.loglog(taus_class, adev_class, "s--", color="tab:orange", label="Classical Packet Sync")
-    ax2.loglog(taus_qcs, adev_qcs, "d-", color="tab:blue", linewidth=2, label="QCS Disciplined (Quantum)")
-    ax2.set_xlabel(r"Averaging Time $\tau$ (s)", fontsize=11)
-    ax2.set_ylabel(r"Allan Deviation $\sigma_y(\tau)$", fontsize=11)
-    ax2.set_title(r"(b) Overlapping Allan Deviation $\sigma_y(\tau)$ Comparison", fontsize=12)
-    ax2.grid(True, which="both", alpha=0.3)
-    ax2.legend(fontsize=10)
-
-    plt.tight_layout()
-    allan_fig_path = cfg.data_figures_dir / "qcs_allan_deviation_comparison.png"
-    plt.savefig(allan_fig_path, dpi=200)
-    print(f"\nAllan deviation figure saved → {allan_fig_path}\n" + "=" * 75)
 
 
 # --- Main Runner ---
@@ -198,7 +97,16 @@ def main() -> None:
         time_unit_scale = 1e9  # nanoseconds
         time_unit_label = "ns"
     else:
-        cfg = DEFAULT_CONFIG
+        # Normalized units (omega = 1): one period lasts 2*pi time units, so the memory
+        # T1/T2 must be rescaled to the same number of clock periods as in physical mode;
+        # otherwise the interrogation time (up to 2*pi) dwarfs T2 = 0.1 and erases the signal.
+        period = 2 * np.pi / DEFAULT_CONFIG.omega
+        cfg = replace(
+            DEFAULT_CONFIG,
+            default_t1=DEFAULT_CONFIG.default_t1 * REFERENCE_FREQ_HZ * period,
+            default_t2=DEFAULT_CONFIG.default_t2 * REFERENCE_FREQ_HZ * period,
+            default_times=np.linspace(0.0, period, args.num_steps, endpoint=False).tolist(),
+        )
         clock_params = {
             "Bob": {"offset": 0.25, "drift": 0.0, "jitter_std": 0.0},
             "Charlie": {"offset": -0.40, "drift": 0.0, "jitter_std": 0.0},
@@ -220,6 +128,7 @@ def main() -> None:
     print(f"  Noise preset        : {args.noise}")
     print(f"  Channel lengths     : {dict(cfg.channel_lengths_km)} km")
     print(f"  Injected skews      : { {k: v['offset'] * time_unit_scale for k, v in clock_params.items()} } {time_unit_label}")
+    print("  Resource            : direct |S_4> in a shared phase convention (phase-assumption-dependent)")
     print(f"{'='*75}\n")
 
     if args.study in ("snapshot", "all"):
@@ -227,10 +136,13 @@ def main() -> None:
         all_results: dict = {"Bob": [], "Charlie": [], "Dave": []}
         all_errors: dict = {"Bob": [], "Charlie": [], "Dave": []}
         out_csv = cfg.data_raw_dir / f"qcs_network_{args.mode}.csv"
+        reset_csv(out_csv)
+        true_offsets: dict = {"Bob": [], "Charlie": [], "Dave": []}
+        heralded: dict = {"Bob": 0, "Charlie": 0, "Dave": 0}
 
         for step_idx, t in enumerate(times):
             tl = Timeline()
-            topo = build_qcs_star_topology(tl, config=cfg, clock_params=clock_params)
+            topo = build_qcs_star_topology(tl, config=cfg, clock_params=clock_params, rng_stream=step_idx)
             tl.init()
 
             protocol = QCSProtocol(topo, shots_per_round=args.shots, omega=OMEGA)
@@ -247,6 +159,8 @@ def main() -> None:
                 mean, err = exps[node]
                 all_results[node].append(mean)
                 all_errors[node].append(err)
+                true_offsets[node].append(res["true_clock_offsets_s"][node])
+                heralded[node] += res["heralded_shots"][node]
 
                 save_raw_row(
                     filepath=out_csv,
@@ -274,35 +188,55 @@ def main() -> None:
         print(f"\nRaw telemetry saved → {out_csv}")
 
         # --- Clock Skew Extraction & Verification ---
-        print(f"\n{'='*75}")
+        period_s = 2 * np.pi / OMEGA
+        err_scale, err_label = (1e12, "ps") if args.mode == "physical" else (1.0, "rad")
+        print(f"\n{'='*100}")
         print(f"  CLOCK SKEW RECOVERY & VERIFICATION TABLE")
-        print(f"{'='*75}")
-        print(f"  {'Node':8s}  {'Injected (ns)':>14s}  {'Estimated (ns)':>15s}  {'Error (ps)':>12s}  {'Fit RMSE':>10s}")
-        print("  " + "-" * 70)
+        print(f"{'='*100}")
+        print("  Ground truth = clock offset at the measurement instant: theta_0 + drift * T0 (+ jitter)")
+        print(f"  Skews are recovered modulo one period T0 = {period_s*time_unit_scale:.2f} {time_unit_label}; "
+              "the branch comes from a coarse prior (T0/4 grid).")
+        print(f"  {'Node':8s}  {f'theta(t) ({time_unit_label})':>14s}  {f'Estimated ({time_unit_label})':>15s}  "
+              f"{f'Error ({err_label})':>12s}  {f'1σ fit ({err_label})':>12s}  {'Error/σ':>8s}  "
+              f"{f'1-node SN ({err_label})':>15s}  {f'Eq.9 F=1 ({err_label})':>15s}  {'Visib.':>7s}")
+        print("  " + "-" * 118)
 
         extracted_metrics = {}
         for node in ["Bob", "Charlie", "Dave"]:
             y_sim = np.array(all_results[node])
-            init_phi_guess = OMEGA * clock_params[node]["offset"]
+            injected_s = float(np.mean(true_offsets[node]))
+            # Coarse prior, as from classical synchronisation: the true offset rounded to a
+            # quarter-period grid (accurate to T0/8). It only selects the 2*pi branch.
+            coarse_s = np.round(injected_s / (period_s / 4)) * (period_s / 4)
             fit_info = extract_clock_skew_from_oscillation(
                 times=times,
                 exp_vals=y_sim,
                 omega=OMEGA,
                 node=node,
-                initial_phase_guess=init_phi_guess,
+                initial_phase_guess=OMEGA * coarse_s,
+                sigma=np.maximum(np.array(all_errors[node]), 1e-6),
             )
             extracted_metrics[node] = fit_info
 
-            injected_s = clock_params[node]["offset"]
             est_s = fit_info["estimated_skew_s"]
-            err_ps = (est_s - injected_s) * 1e12
+            err_s = est_s - injected_s
+            sig_s = fit_info["skew_err_s"]
+            vis = fit_info["fitted_amplitude"] / THEORETICAL_AMPLITUDES[node]
+            # Expected shot-noise floor of this single-node estimator, and the paper's
+            # (more optimistic) Eq. 9 shot-noise term for the same number of copies.
+            sn_s = single_node_phase_error(THEORETICAL_AMPLITUDES[node], vis, heralded[node]) / OMEGA
+            eq9_s = preskill_error_bound(max(1, heralded[node]), 1.0, OMEGA)
 
             print(
                 f"  {node:8s}  "
-                f"{injected_s * 1e9:>14.3f}  "
-                f"{est_s * 1e9:>15.3f}  "
-                f"{err_ps:>12.1f}  "
-                f"{fit_info['rmse']:>10.4f}"
+                f"{injected_s * time_unit_scale:>14.3f}  "
+                f"{est_s * time_unit_scale:>15.3f}  "
+                f"{err_s * err_scale:>12.4f}  "
+                f"{sig_s * err_scale:>12.4f}  "
+                f"{err_s / sig_s:>8.2f}  "
+                f"{sn_s * err_scale:>15.4f}  "
+                f"{eq9_s * err_scale:>15.4f}  "
+                f"{vis:>7.3f}"
             )
 
         # --- Publication Plotting ---
@@ -313,7 +247,7 @@ def main() -> None:
 
         for ax, node in zip(axes, ["Bob", "Charlie", "Dave"]):
             amp_th = THEORETICAL_AMPLITUDES[node]
-            inj_skew = clock_params[node]["offset"]
+            inj_skew = float(np.mean(true_offsets[node]))
             est_skew = extracted_metrics[node]["estimated_skew_s"]
 
             # Theoretical reference with injected skew
@@ -322,7 +256,7 @@ def main() -> None:
             errs = np.array(all_errors[node])
 
             ax.plot(t_plot, theory_curve, "k--", linewidth=1.5,
-                    label=rf"Theory ($\theta = {inj_skew*time_unit_scale:+.1f}\,${time_unit_label})")
+                    label=rf"Ideal theory, V=1 ($\theta = {inj_skew*time_unit_scale:+.1f}\,${time_unit_label})")
             ax.errorbar(t_plot, sim, yerr=errs, fmt="o-", color=colors[node],
                         capsize=3, label=rf"{node} Sim (Fit $\hat{{\theta}} = {est_skew*time_unit_scale:+.1f}\,${time_unit_label})",
                         linewidth=1)
@@ -333,7 +267,7 @@ def main() -> None:
         axes[-1].set_xlabel(f"Nominal Interrogation Time ({time_unit_label})", fontsize=11)
         axes[0].set_title(
             f"Multiparty QCS Simulation — {args.mode.capitalize()} Mode ({args.noise} noise, {args.shots} shots)\n"
-            f"Metropolitan Star Network: 10 km (B), 20 km (C), 15 km (D)",
+            "Star network: " + ", ".join(f"{k[0]} {v:g} km" for k, v in cfg.channel_lengths_km.items()),
             fontsize=12,
         )
         plt.tight_layout()
@@ -343,7 +277,12 @@ def main() -> None:
         print(f"\nOscillation figure saved → {fig_path}\n")
 
     if args.study in ("tracking", "all"):
-        run_continuous_tracking_allan_study(cfg, shots=args.shots, num_epochs=30)
+        # Realistic tracking on one persistent timeline lives in the campaign script; it uses
+        # this run's physical config (frequency, memory T1/T2, link lengths, seed).
+        if args.mode != "physical":
+            raise SystemExit("--study tracking needs --mode physical (normalized units have no physical clock rates)")
+        from qcs_simulation.experiments.run_realistic_network_campaign import tracking_allan_study
+        tracking_allan_study(cfg, shots=args.shots, num_epochs=30, label=f"netsim_{OMEGA / (2 * np.pi) / 1e6:g}MHz")
 
 
 if __name__ == "__main__":

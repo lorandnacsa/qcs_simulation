@@ -1,16 +1,37 @@
 #!/usr/bin/env python3
-"""run_preskill_benchmark.py — Preskill Phase Error Scaling Verification.
+"""run_preskill_benchmark.py — Monte-Carlo benchmark of the timing-error estimate, Eq. (9).
 
-Implements the theoretical timing-error formula from Oujaa et al.:
+Oujaa et al. Eq. (9) (derived in their Appendix, Eqs. 77-90):
 
-    ω·δt ≈ √( 1/(2M) + 4(1 - F_super) )
+    ω·δt ≈ √( 1/(2M) + 4(1 − F_super) )
 
-Sweeps over supersinglet fidelities and shot counts, compares simulated
-RMS timing error against the theoretical bound, and exports scaling figures.
+What is simulated
+-----------------
+For each fidelity F and number of copies M, `trials` independent timing estimates are made
+at the sensitivity point ωt = π/2 and their RMS error (truth: zero offset) is reported with
+its standard error.
+
+Infidelity is modelled as in the paper's Eq. (77): a coherent residual phase
+e^{-iεZ_1}|S> with F = cos²ε (the worst case for timing). The offset 2ε is *injected*, so
+the floor 2ε ≈ 2√(1−F) is reproduced by construction; the benchmark checks the shot-noise
+term and the crossover between the two regimes.
+
+The estimator
+-------------
+Each copy yields the receiver-averaged normalised outcome (1/3) Σ_n x_n / A_n. This average
+is a construct of this project (the paper normalises each party's own signal by A_n and
+never averages over receivers). Its shot noise is larger than the 1/(2M) term of Eq. (9),
+so in the shot-noise regime the simulated points lie above the paper's curve; only the
+paper's Eq. (9) is drawn for comparison.
+
+Points where more than 1 % of the estimates saturate (|f̄| > 1, arcsin clipped) are drawn
+hollow: there the estimator is non-linear and neither curve applies.
+
+Outputs: data/raw/qcs_preskill_scaling.csv, data/figures/qcs_preskill_error_scaling.png
 
 Usage:
-    PYTHONPATH=/workspace python qcs_simulation/experiments/run_preskill_benchmark.py
-    PYTHONPATH=/workspace python qcs_simulation/experiments/run_preskill_benchmark.py --trials 20
+    python qcs_simulation/experiments/run_preskill_benchmark.py
+    python qcs_simulation/experiments/run_preskill_benchmark.py --trials 100 --shot-budget 300000
 """
 
 import argparse
@@ -21,257 +42,133 @@ import matplotlib
 matplotlib.use("Agg")
 import matplotlib.pyplot as plt
 import numpy as np
-from qiskit_aer import AerSimulator
 
 ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(ROOT.parent))
 
 from qcs_simulation.utils.config import DEFAULT_CONFIG
-from qcs_simulation.utils.io import save_raw_row
-from qcs_simulation.core.circuit import build_qcs_circuit
-from qcs_simulation.core.measurement import compute_node_expectations_from_counts
-from qcs_simulation.core.analysis import preskill_error_bound
+from qcs_simulation.utils.io import save_raw_rows
+from qcs_simulation.core.analysis import (
+    preskill_error_bound,
+    simulate_eq9_timing_error,
+)
 
-OMEGA = DEFAULT_CONFIG.omega
-AMPLITUDES = {"Bob": 1 / 3, "Charlie": -2 / 3, "Dave": -2 / 3}
+# ω⁻¹ for Cs-133 (Oujaa et al., p. 4), to quote the dimensionless error in picoseconds
+CS_INV_OMEGA_PS = 17.3
 
-# Peak sensitivity for timing error: cos(ωt) ≈ 0  →  t = π/(2ω)
-T_SENSITIVITY = np.pi / (2 * OMEGA)
+FIDELITIES = [0.9, 0.99, 0.999, 1.0]  # top-to-bottom order of the curves in the figure
+SHOT_COUNTS = [10, 30, 100, 300, 1000, 3000, 10000, 50000]
+MIN_TRIALS = 30
+CLIP_LIMIT = 0.01  # share of saturated estimates above which a point is flagged
 
-
-# --- Protocol Runner ---
-
-def run_step(epsilon: float, shots: int) -> dict[str, float]:
-    """Run one QCS shot-count trial with Preskill phase ε (no noise).
-
-    Args:
-        epsilon: Preskill phase injection angle (radians).
-        shots: Number of Aer measurement shots.
-
-    Returns:
-        dict[str, float]: Mapping of receiver node names to measured expectation <X>.
-    """
-    qc = build_qcs_circuit(times=[T_SENSITIVITY] * 3, omega=OMEGA, epsilon=epsilon)
-    counts = AerSimulator().run(qc, shots=shots).result().get_counts()
-    exps = compute_node_expectations_from_counts(counts)
-    return {n: v[0] for n, v in exps.items()}
+COLORS = {1.0: "black", 0.999: "tab:green", 0.99: "tab:blue", 0.9: "tab:red"}
 
 
-# --- Scaling Verification ---
-
-def verify_preskill_scaling(
-    fidelities: list[float],
-    shot_counts: list[int],
-    num_trials: int,
-    csv_path: Path,
-    out_dir: Path,
-) -> dict:
-    """Sweep fidelities × shot counts, compare sim vs. theory.
-
-    Args:
-        fidelities: List of supersinglet state fidelities F_super.
-        shot_counts: List of shot counts / copies M.
-        num_trials: Repetitions per parameter combination.
-        csv_path: Output CSV file path.
-        out_dir: Output directory for plots.
-
-    Returns:
-        dict: Harvested scaling telemetry across fidelities and shot counts.
-    """
-    print(f"\n{'='*70}")
-    print("PRESKILL TIMING ERROR SCALING   ω·δt = √(1/2M + 4(1−F))")
-    print(f"{'='*70}")
-
-    results: dict = {}
-
-    for F in fidelities:
-        epsilon = np.arccos(np.sqrt(F))
-        results[F] = {"M": [], "sim": [], "theory": [], "bias": [], "std": []}
-
-        print(f"\n  F = {F}  (ε = {epsilon:.4f} rad)")
-        print(f"  {'Shots':>8s}  {'ω·δt sim':>12s}  {'ω·δt theory':>13s}  {'δt(Cs) [ps]':>14s}  {'bias':>10s}  {'std':>10s}")
-        print("  " + "-" * 76)
-
-        for M in shot_counts:
-            theory = np.sqrt(1.0 / (2 * M) + 4 * (1 - F))
-            trial_shifts = []
-
-            for _ in range(num_trials):
-                m = run_step(epsilon, shots=M)
-                y_est = np.mean([m[n] / AMPLITUDES[n] for n in AMPLITUDES])
-                y_clip = np.clip(y_est, -1.0, 1.0)
-                trial_shifts.append(-np.arcsin(y_clip))
-
-            arr = np.array(trial_shifts)
-            bias = float(np.mean(arr))
-            std = float(np.std(arr))
-            omega_dt_sim = float(np.sqrt(np.mean(arr ** 2)))
-            dt_cs_ps = omega_dt_sim * 17.3  # Oujaa et al. p. 4: ω^{-1} = 17.3 ps for Cs
-
-            results[F]["M"].append(M)
-            results[F]["sim"].append(omega_dt_sim)
-            results[F]["theory"].append(theory)
-            results[F]["bias"].append(bias)
-            results[F]["std"].append(std)
-
-            save_raw_row(csv_path, {
-                "round_id": M, "node": "avg",
-                "t_nominal": F, "t_local": epsilon,
-                "t_wait_memory": 0.0, "measurement_outcome": M,
-                "exp_val_x": omega_dt_sim, "std_err_x": std,
-                "noise_model": f"F={F}",
-            })
-
-            print(f"  {M:>8d}  {omega_dt_sim:>12.5f}  {theory:>13.5f}  {dt_cs_ps:>12.2f} ps  {bias:>10.5f}  {std:>10.5f}")
-
-    return results
+def trials_for(m: int, max_trials: int, shot_budget: int) -> int:
+    """Trials for a point: as many as the shot budget allows, between MIN_TRIALS and max_trials."""
+    return int(np.clip(shot_budget // m, min(MIN_TRIALS, max_trials), max_trials))
 
 
-# --- Dynamics Study ---
-
-def preskill_dynamics_study(
-    fidelities: list[float],
-    shots: int,
-    out_dir: Path,
-) -> None:
-    """Plot time-domain oscillation waveforms for each fidelity level.
-
-    Args:
-        fidelities: List of supersinglet state fidelities F_super.
-        shots: Number of measurement shots per time step.
-        out_dir: Output directory for generated figure.
-    """
-    times = np.linspace(0, 2 * np.pi / OMEGA, 25)
-    node = "Bob"
-    fig, (ax1, ax2) = plt.subplots(1, 2, figsize=(14, 5))
-    colors = {1.0: "tab:black", 0.99: "tab:blue", 0.90: "tab:red"}
-
-    extracted_phases = []
-    theoretical_phases = []
-
-    for F in fidelities:
-        epsilon = 0.0 if F >= 1.0 else np.arccos(np.sqrt(F))
-        c = colors.get(F, "tab:purple")
-        expected_phase = 2.0 * epsilon
-        theoretical_phases.append(expected_phase)
-
-        sim_vals, sim_errs = [], []
-        for t in times:
-            qc = build_qcs_circuit([t, t, t], omega=OMEGA, epsilon=epsilon)
-            counts = AerSimulator().run(qc, shots=shots).result().get_counts()
-            exps = compute_node_expectations_from_counts(counts)
-            sim_vals.append(exps[node][0])
-            sim_errs.append(exps[node][1])
-
-        sim_vals = np.array(sim_vals)
-        sim_errs = np.array(sim_errs)
-
-        # Simple cosine phase fit
-        def fit_fn(t, A, phi):
-            return A * np.cos(OMEGA * t - phi)
-
-        from scipy.optimize import curve_fit
-        popt, _ = curve_fit(fit_fn, times, sim_vals,
-                            p0=[AMPLITUDES[node], expected_phase], maxfev=10000)
-        extracted_phases.append(popt[1])
-
-        theory_curve = AMPLITUDES[node] * np.cos(OMEGA * times - expected_phase)
-        label = f"F={F}  (theory Δφ={expected_phase:.3f}, fit φ={popt[1]:.3f})"
-        ax1.plot(times, theory_curve, "--", color=c, alpha=0.7)
-        ax1.errorbar(times, sim_vals, yerr=sim_errs, fmt="o",
-                     color=c, capsize=2, label=label)
-
-    ax1.set_xlabel(r"$\omega t$")
-    ax1.set_ylabel(rf"$\langle X_B \rangle$")
-    ax1.set_title("Preskill Phase Dynamics")
-    ax1.grid(alpha=0.3)
-    ax1.legend(fontsize=8)
-
-    ax2.plot(theoretical_phases, theoretical_phases, "k--", label=r"$\Delta\phi = 2\epsilon$")
-    ax2.plot(theoretical_phases, extracted_phases, "ro", markersize=8, label="Fitted φ")
-    ax2.set_xlabel(r"Theoretical $2\epsilon$ (rad)")
-    ax2.set_ylabel(r"Fitted $\phi_{\rm fit}$ (rad)")
-    ax2.set_title("Phase Extraction Verification")
-    ax2.grid(alpha=0.3)
-    ax2.legend()
-
-    plt.tight_layout()
-    fig_path = out_dir / "qcs_preskill_dynamics.png"
-    plt.savefig(fig_path, dpi=200)
-    print(f"Saved → {fig_path}")
+def run_scaling(max_trials: int, shot_budget: int) -> list[dict]:
+    """Sweep fidelity × M and return one row per point."""
+    print(f"\n{'=' * 104}")
+    print("TIMING-ERROR SCALING   paper Eq. 9: ω·δt ≈ √(1/2M + 4(1−F))   [ω·δt in rad]")
+    print(f"{'=' * 104}")
+    rows = []
+    for F in FIDELITIES:
+        eps = float(np.arccos(np.sqrt(F)))
+        print(f"\n  F = {F}  (injected 2ε = {2 * eps:.4f} rad)")
+        print(f"  {'M':>6s} {'trials':>6s}  {'sim':>8s} {'± err':>7s}  {'Eq. 9':>8s}  "
+              f"{'bias':>8s} {'std':>7s}  {'clipped':>7s}  {'δt(Cs)':>9s}")
+        print("  " + "-" * 92)
+        for j, M in enumerate(SHOT_COUNTS):
+            n_trials = trials_for(M, max_trials, shot_budget)
+            seed = DEFAULT_CONFIG.aer_seed(32, 0, j, int(round(F * 1e4)))
+            mc = simulate_eq9_timing_error(F, M, n_trials, seed=seed, model="worst_case")
+            row = {
+                "fidelity": F, "epsilon_rad": eps, "M": M, "trials": n_trials,
+                "omega_dt_sim": mc["rms"], "omega_dt_sim_err": mc["rms_err"],
+                "bias_rad": mc["bias"], "std_rad": mc["std"], "clip_fraction": mc["clip_fraction"],
+                "eq9_paper": preskill_error_bound(M, F, 1.0),
+            }
+            rows.append(row)
+            flag = "*" if mc["clip_fraction"] > CLIP_LIMIT else " "
+            print(f"  {M:>6d} {n_trials:>6d}  {mc['rms']:>8.4f} {mc['rms_err']:>7.4f}  {row['eq9_paper']:>8.4f} "
+                  f"{mc['bias']:>+8.4f} {mc['std']:>7.4f}  "
+                  f"{mc['clip_fraction'] * 100:>5.1f}%{flag}  {mc['rms'] * CS_INV_OMEGA_PS:>6.2f} ps")
+    print(f"\n  * more than {CLIP_LIMIT:.0%} of the estimates saturate (|f̄| > 1): outside the linear error model")
+    return rows
 
 
-# --- Scaling Figure ---
+def plot_scaling(rows: list[dict], out_dir: Path) -> Path:
+    """Timing error vs M: simulation (with standard errors) against the paper's Eq. (9)."""
+    m_dense = np.logspace(np.log10(min(SHOT_COUNTS)) - 0.15, np.log10(max(SHOT_COUNTS)) + 0.15, 300)
+    fig, ax = plt.subplots(figsize=(12.5, 6.5))
 
-def plot_scaling(results: dict, out_dir: Path) -> None:
-    """Plot timing error standard deviation as a function of shot count M.
+    for F in FIDELITIES:
+        c = COLORS[F]
+        ax.plot(m_dense, np.sqrt(1.0 / (2 * m_dense) + 4 * (1 - F)), "-", color=c, linewidth=1.6)
 
-    Args:
-        results: Results dictionary returned from verify_preskill_scaling.
-        out_dir: Output directory for saving the figure.
-    """
-    M_dense = np.logspace(0, 5, 300)
-    sql = 1.0 / np.sqrt(2 * M_dense)
-    colors = {0.9: "tab:red", 0.99: "tab:blue", 0.999: "tab:green"}
+    for F in FIDELITIES:
+        sel = [r for r in rows if r["fidelity"] == F]
+        c = COLORS[F]
+        for linear in (True, False):
+            pts = [r for r in sel if (r["clip_fraction"] <= CLIP_LIMIT) == linear]
+            if not pts:
+                continue
+            ax.errorbar([r["M"] for r in pts], [r["omega_dt_sim"] for r in pts],
+                        yerr=[r["omega_dt_sim_err"] for r in pts], fmt="o", color=c, markersize=6,
+                        markerfacecolor=c if linear else "none", capsize=3, linestyle="none",
+                        label=f"simulation, F = {F}" if linear else None)
 
-    plt.figure(figsize=(9, 6))
-    plt.plot(M_dense, sql, "k:", linewidth=1.5, label="SQL 1/√(2M)")
-
-    for F, data in results.items():
-        c = colors.get(F, "tab:purple")
-        theory_dense = np.sqrt(1.0 / (2 * M_dense) + 4 * (1 - F))
-        plt.plot(M_dense, theory_dense, "-", color=c, linewidth=2,
-                 label=rf"Theory $F={F}$")
-        plt.axhline(2 * np.sqrt(1 - F), linestyle="--", color=c, alpha=0.3)
-        plt.plot(data["M"], data["sim"], "o", color=c, markersize=6,
-                 label=rf"Sim $F={F}$")
-
-    plt.xscale("log")
-    plt.yscale("log")
-    plt.xlabel(r"Copies / shots $M$")
-    plt.ylabel(r"$\omega\,\delta t$")
-    plt.title(r"Preskill Timing Error:  $\omega\delta t = \sqrt{1/2M + 4(1-F)}$")
-    plt.grid(True, which="both", alpha=0.3)
-    plt.legend(fontsize=9, loc="lower left")
-    plt.tight_layout()
+    handles, labels = ax.get_legend_handles_labels()
+    extra = [
+        plt.Line2D([], [], color="gray", linestyle="-", linewidth=1.6, label=r"Eq. 9: $\sqrt{1/2M + 4(1-F)}$"),
+        plt.Line2D([], [], color="gray", marker="o", markerfacecolor="none", linestyle="none",
+                   label=f"hollow: >{CLIP_LIMIT:.0%} of estimates saturated"),
+    ]
+    ax.legend(handles=handles + extra, fontsize=8, loc="center left", bbox_to_anchor=(1.01, 0.5))
+    ax.set_xscale("log")
+    ax.set_yscale("log")
+    ax.set_xlabel(r"Copies $M$ per estimate")
+    ax.set_ylabel(r"RMS timing error $\omega\,\delta t$ (rad)")
+    ax.set_title("Eq. (9) benchmark: receiver-averaged estimator at $\\omega t = \\pi/2$\n"
+                 "lines: paper Eq. (9), per fidelity; markers: simulation")
+    ax.grid(True, which="both", alpha=0.3)
+    fig.tight_layout()
 
     fig_path = out_dir / "qcs_preskill_error_scaling.png"
-    plt.savefig(fig_path, dpi=200)
-    print(f"Saved → {fig_path}")
+    fig.savefig(fig_path, dpi=200)
+    plt.close(fig)
+    return fig_path
 
-
-# --- CLI Interface ---
 
 def parse_args() -> argparse.Namespace:
-    """Parse command line arguments for the Preskill benchmark."""
-    p = argparse.ArgumentParser(description="Preskill phase scaling verification")
-    p.add_argument("--trials", type=int, default=10,
-                   help="Number of trials per point (default: %(default)s)")
-    p.add_argument("--shots_dynamics", type=int, default=20000,
-                   help="Shots for dynamics curve sweep (default: %(default)s)")
-    p.add_argument("--study", choices=["scaling", "dynamics", "all"], default="all")
-    return p.parse_args()
+    """Parse command line arguments."""
+    p = argparse.ArgumentParser(description="Monte-Carlo benchmark of the timing-error estimate (Oujaa et al. Eq. 9)")
+    p.add_argument("--trials", type=int, default=300,
+                   help="Maximum independent estimates per point (default: %(default)s)")
+    p.add_argument("--shot-budget", type=int, default=1_000_000,
+                   help="Simulated copies per point; large M gets fewer trials, never below "
+                        f"{MIN_TRIALS} (default: %(default)s)")
+    args = p.parse_args()
+    if args.trials < 2:
+        p.error("--trials must be at least 2 (an RMS needs a spread)")
+    return args
 
 
 def main() -> None:
-    """Main execution entry point."""
+    """Run the sweep, write the CSV and the figure."""
     args = parse_args()
     cfg = DEFAULT_CONFIG
     cfg.ensure_directories()
+
+    rows = run_scaling(args.trials, args.shot_budget)
+
     csv_path = cfg.data_raw_dir / "qcs_preskill_scaling.csv"
-    out_dir = cfg.data_figures_dir
-
-    fidelities = [0.9, 0.99, 0.999]
-    shot_counts = [10, 30, 100, 300, 1000, 3000, 10000]
-
-    if args.study in ("scaling", "all"):
-        results = verify_preskill_scaling(
-            fidelities, shot_counts, args.trials, csv_path, out_dir
-        )
-        plot_scaling(results, out_dir)
-
-    if args.study in ("dynamics", "all"):
-        preskill_dynamics_study(fidelities, args.shots_dynamics, out_dir)
+    save_raw_rows(csv_path, rows)
+    print(f"\nSaved → {csv_path}")
+    print(f"Saved → {plot_scaling(rows, cfg.data_figures_dir)}")
 
 
 if __name__ == "__main__":

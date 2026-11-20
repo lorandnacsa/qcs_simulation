@@ -103,36 +103,42 @@ def compute_allan_deviation(
     phase_or_freq_series: np.ndarray,
     sampling_rate: float = 1.0,
 ) -> Tuple[np.ndarray, np.ndarray]:
-    """Compute overlapping Allan deviation σ_y(τ) across multiple averaging factors m.
+    """Overlapping Allan deviation sigma_y(tau) from *time-error (phase) data* x_i in seconds.
+
+        sigma_y^2(tau) = sum_i (x_{i+2m} - 2 x_{i+m} + x_i)^2 / (2 tau^2 (n - 2m)),  tau = m tau0
+
+    (IEEE 1139 / NIST SP 1065 phase-data estimator.) The previous implementation divided by
+    m^2 instead of tau^2, which is only correct for tau0 = 1 s.
 
     Args:
-        phase_or_freq_series: 1D array of successive clock frequency/phase offsets.
-        sampling_rate: Rate in Hz (1 / sampling interval).
+        phase_or_freq_series: Time-error samples x_i (s), spaced tau0 = 1 / sampling_rate.
+        sampling_rate: Samples per second.
 
     Returns:
-        Tuple of (taus, adevs) arrays.
+        (taus, adevs).
     """
-    y = np.asarray(phase_or_freq_series, dtype=float)
-    n = len(y)
+    x = np.asarray(phase_or_freq_series, dtype=float)
+    n = len(x)
+    tau0 = 1.0 / sampling_rate
     if n < 4:
-        return np.array([1.0 / sampling_rate]), np.array([np.std(y)])
-
-    max_m = max(1, n // 3)
-    # Logarithmically spaced averaging factors
+        return np.array([tau0]), np.array([np.std(x) / tau0])
+    max_m = max(1, (n - 1) // 2)
     m_factors = np.unique(np.logspace(0, np.log10(max_m), num=min(15, max_m)).astype(int))
-    taus = []
-    adevs = []
-
+    taus, adevs = [], []
     for m in m_factors:
-        tau = m / sampling_rate
-        # Overlapping Allan variance calculation
-        diffs = y[2 * m :] - 2 * y[m : n - m] + y[: n - 2 * m]
-        allan_var = np.sum(diffs**2) / (2.0 * m**2 * (n - 2 * m))
-        if allan_var >= 0:
-            taus.append(tau)
-            adevs.append(np.sqrt(allan_var))
-
+        tau = m * tau0
+        diffs = x[2 * m:] - 2 * x[m:n - m] + x[:n - 2 * m]
+        if diffs.size == 0:
+            continue
+        taus.append(tau)
+        adevs.append(np.sqrt(np.sum(diffs**2) / (2.0 * tau**2 * diffs.size)))
     return np.array(taus), np.array(adevs)
+
+
+def compute_time_deviation(x: np.ndarray, sampling_rate: float = 1.0) -> Tuple[np.ndarray, np.ndarray]:
+    """Time deviation TDEV(tau) = tau / sqrt(3) * MDEV(tau) ≈ tau/sqrt(3) * ADEV (white PM approx.)."""
+    taus, adev = compute_allan_deviation(x, sampling_rate)
+    return taus, taus * adev / np.sqrt(3.0)
 
 
 def preskill_error_bound(
@@ -142,13 +148,13 @@ def preskill_error_bound(
     t2: Optional[float] = None,
     wait_time: float = 0.0,
 ) -> float:
-    """Calculate theoretical timing error bound per Oujaa et al. Eq. (9).
+    """Timing-error estimate of Oujaa et al. Eq. (9) (derived in their Appendix Eq. 90):
 
-    Formula:
-        δt = 1/omega * sqrt( 1/(2*M*eta) + 4*(1 - F_super) )
+        delta_t ≈ (1/omega) * sqrt( 1/(2M) + 4 (1 - F_super) )
 
-    where M is shot count, F_super is supersinglet fidelity, and eta = exp(-2*wait_time/T2)
-    accounts for optional quantum memory dephasing.
+    PROJECT EXTENSION (not in the paper): if `t2` and `wait_time` are given, M is replaced by
+    an effective M*eta with eta = exp(-2 wait_time / T2), a heuristic for memory dephasing.
+    With t2=None this is exactly the paper's Eq. (9).
 
     Args:
         n_shots: Number of measurement shots / state copies M.
@@ -175,3 +181,81 @@ def preskill_error_bound(
     fid_term = 4.0 * max(0.0, 1.0 - float(fidelity))
 
     return float(np.sqrt(sql_term + fid_term) / omega)
+
+
+def single_node_phase_error(amplitude: float, visibility: float, total_copies: float) -> float:
+    """Shot-noise phase uncertainty (rad) of a single-node cosine fit over one period.
+
+    For M_tot heralded copies spread uniformly over a period and <X_n> = V A_n cos(wt - phi):
+        Var(phi) = (1 - (V A)^2 / 4) / ((V A)^2 M_tot / 2)  ≈  2 / ((V A)^2 M_tot).
+    The paper's Eq. (9) shot-noise term 1/(2M) corresponds to a unit-amplitude signal read at
+    its steepest point; a single node with |A_n| = 1/3 is ~6x worse.
+    """
+    va2 = (visibility * amplitude) ** 2
+    if va2 <= 0 or total_copies <= 0:
+        return float("nan")
+    return float(np.sqrt((1.0 - va2 / 4.0) / (va2 * total_copies / 2.0)))
+
+
+# Per-copy variance of the Eq. (39) unified estimator f_bar at the sensitivity point
+# omega t = pi/2 for N = 4: Var = (1/9) sum_ij <X_i X_j> / (A_i A_j) = 3 (exact).
+FBAR_VARIANCE_PER_COPY_N4 = 3.0
+
+
+def corrected_timing_error(n_shots: int, fidelity: float = 1.0, omega: float = 1.0,
+                           variance_per_copy: float = FBAR_VARIANCE_PER_COPY_N4) -> float:
+    """Eq. (9) with the shot-noise term of the actual Eq. (39) estimator:
+
+        delta_t ≈ (1/omega) sqrt( Var/M + 4 (1 - F) ),   Var = 3 for N = 4 (paper: 1/2)
+    """
+    return float(np.sqrt(variance_per_copy / n_shots + 4.0 * max(0.0, 1.0 - fidelity)) / omega)
+
+
+def simulate_eq9_timing_error(
+    fidelity: float,
+    n_copies: int,
+    trials: int,
+    seed: int = 0,
+    model: str = "worst_case",
+) -> Dict[str, float]:
+    """Monte-Carlo timing error (omega = 1) of the Eq. (39) estimator at omega t = pi/2.
+
+    Args:
+        fidelity: Supersinglet fidelity F.
+        n_copies: Copies M per estimate.
+        trials: Independent estimates.
+        seed: Random seed.
+        model: "worst_case" -> coherent residual phase eps = arccos(sqrt F) (paper D9);
+               "incoherent" -> rho = p|S><S| + (1-p) I/16 with the same fidelity.
+
+    Returns:
+        dict (radians == omega * delta t) with
+            rms, bias, std : of the per-trial estimates (truth = 0, so rms includes the bias);
+            rms_err        : standard error of rms from the spread of the squared estimates;
+            clip_fraction  : share of trials with |f_bar| > 1, where arcsin saturates and the
+                             estimate no longer follows the linear error model;
+            trials         : number of estimates.
+    """
+    from qcs_simulation.core.circuit import simulate_qcs_shots
+    from qcs_simulation.core.states import receiver_names, supersinglet_vector, theoretical_amplitudes
+
+    amps = theoretical_amplitudes(4)
+    names = receiver_names(4)
+    if model == "incoherent":
+        p = (fidelity - 1 / 16) / (1 - 1 / 16)
+        psi = supersinglet_vector(4)
+        state, eps = p * np.outer(psi, psi.conj()) + (1 - p) * np.eye(16) / 16, 0.0
+    elif model == "worst_case":
+        state, eps = None, float(np.arccos(np.sqrt(fidelity)))
+    else:
+        raise ValueError(model)
+    bits = simulate_qcs_shots([np.pi / 2], n_copies * trials, state=state, seed=seed, epsilon=eps)
+    vals = np.stack([(1 - 2 * bits[:, k]) / amps[r] for k, r in enumerate(names, start=1)], axis=1).mean(axis=1)
+    f_bar = vals.reshape(trials, n_copies).mean(axis=1)
+    phi_hat = np.arcsin(np.clip(f_bar, -1, 1))  # f_bar = sin(phi) at omega t = pi/2; truth phi = 0
+    sq = phi_hat**2
+    rms = float(np.sqrt(sq.mean()))
+    # Delta method: rms = sqrt(mean(sq))  ->  se(rms) = se(mean(sq)) / (2 rms)
+    rms_err = float(sq.std(ddof=1) / np.sqrt(trials) / (2.0 * rms)) if trials > 1 and rms > 0 else float("nan")
+    return {"rms": rms, "bias": float(phi_hat.mean()), "std": float(phi_hat.std()), "rms_err": rms_err,
+            "clip_fraction": float(np.mean(np.abs(f_bar) > 1.0)), "trials": int(trials)}

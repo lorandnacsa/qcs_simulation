@@ -2,7 +2,4 @@ __pycache__/
 *.py[cod]
 *$py.class
 .pytest_cache/
-tests/
-documentation/
-.gitignore
-pyproject.toml
+documentation/.obsidian/workspace.json

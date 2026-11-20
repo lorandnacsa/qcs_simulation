@@ -43,6 +43,45 @@ def save_raw_row(
         writer.writerow(row_data)
 
 
+def reset_csv(filepath: Path) -> None:
+    """Delete an output CSV so that the next run starts from an empty file.
+
+    Every experiment calls this once at start-up, guaranteeing that a CSV holds exactly one run.
+
+    Args:
+        filepath: Path to the CSV file to reset.
+    """
+    filepath = Path(filepath)
+    if filepath.exists():
+        filepath.unlink()
+
+
+def save_raw_rows(
+    filepath: Path,
+    rows: List[Dict[str, Any]],
+    fieldnames: Optional[List[str]] = None,
+) -> None:
+    """Write many rows at once (overwrites the file).
+
+    Args:
+        filepath: Destination CSV path.
+        rows: Row dictionaries.
+        fieldnames: Column order (defaults to the union of keys in insertion order).
+    """
+    filepath = Path(filepath)
+    filepath.parent.mkdir(parents=True, exist_ok=True)
+    if fieldnames is None:
+        fieldnames = []
+        for r in rows:
+            for k in r:
+                if k not in fieldnames:
+                    fieldnames.append(k)
+    with open(filepath, mode="w", newline="", encoding="utf-8") as f:
+        writer = csv.DictWriter(f, fieldnames=fieldnames, extrasaction="ignore")
+        writer.writeheader()
+        writer.writerows(rows)
+
+
 def load_raw_data(filepath: Path) -> pd.DataFrame:
     """Load raw CSV telemetry data into a pandas DataFrame.
 

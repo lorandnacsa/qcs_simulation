@@ -1,120 +1,190 @@
-"""Quantum circuit builder for Singlet-based Quantum Clock Synchronization."""
+"""Quantum circuit builder and shot runner for supersinglet Quantum Clock Synchronization.
 
-from typing import Dict, List, Optional, Union
+Protocol (Oujaa et al. Fig. 1, Steps 5-8), for N parties with Alice = qubit 0:
+    1. Prepare the N-qubit resource (|S_N> by default, or any eigenvector of a mixed state).
+    2. Fibre transit noise on receiver qubits (only when the resource is distributed directly).
+    3. Optional common-mode Preskill phase Rz(2 eps) on Alice ("worst_case_eps" model, D9).
+    4. Memory dwell noise on Alice's qubit; Alice measures X (H + measure) and broadcasts her bit
+       (her readout error is applied per shot by the network protocol).
+    5. Feed-forward: receivers apply Z if Alice's bit is 1 (equivalent to a classical sign flip).
+    6. Memory dwell noise; free precession Rz(omega * t_n) on each receiver, where t_n is the
+       true elapsed time between Alice's and receiver n's measurement.
+    7. Optional receiver frame rotation Rz(phi_n): an *unpurified* resource seen in receiver
+       n's independent local phase convention (the Preskill phase problem).
+    8. Receivers measure X.
+"""
+
+from typing import Dict, List, Optional, Sequence, Union
+
 import numpy as np
 from qiskit import ClassicalRegister, QuantumCircuit, QuantumRegister
-from qcs_simulation.core.states import four_qubit_supersinglet_vector
+from qiskit_aer import AerSimulator
+
+from qcs_simulation.core.states import party_names, supersinglet_vector
+
+TimesLike = Union[float, Sequence[float], Dict[str, float]]
+
+
+def _resolve_times(times: TimesLike, receivers: List[str]) -> Dict[str, float]:
+    if isinstance(times, dict):
+        return {r: float(times.get(r, 0.0)) for r in receivers}
+    if isinstance(times, (list, tuple, np.ndarray)):
+        vals = [float(t) for t in times]
+        if len(vals) == 1:
+            return {r: vals[0] for r in receivers}
+        if len(vals) == len(receivers):
+            return dict(zip(receivers, vals))
+        if len(vals) == len(receivers) + 1:  # first entry is Alice (no precession)
+            return dict(zip(receivers, vals[1:]))
+        raise ValueError(f"times list must contain 1, {len(receivers)} or {len(receivers) + 1} elements.")
+    return {r: float(times) for r in receivers}
 
 
 def build_qcs_circuit(
-    times: Union[Dict[str, float], List[float]],
+    times: TimesLike,
     omega: float = 1.0,
     epsilon: float = 0.0,
     alice_outcome: Optional[int] = None,
     measure_receivers: bool = True,
     measure_alice: bool = True,
     include_channel_step: bool = True,
+    num_parties: int = 4,
+    receiver_phases: Optional[Dict[str, float]] = None,
+    initial_state: Optional[np.ndarray] = None,
+    noise=None,
 ) -> QuantumCircuit:
-    """Construct the 4-party QCS quantum circuit.
-
-    Qubit mapping:
-        - Qubit 0: Alice (Master node)
-        - Qubit 1: Bob (Receiver 1)
-        - Qubit 2: Charlie (Receiver 2)
-        - Qubit 3: Dave (Receiver 3)
-
-    Protocol flow:
-        1. Initialize 4 qubits in the |ψ0⟩ supersinglet state.
-        2. Optical fiber transit step (single-pass channel marker for receivers).
-        3. Optional Preskill phase injection Rz(2*epsilon) on Alice (uncalibrated frame).
-        4. Alice measures in the X basis (H + Measure).
-        5. Conditional Z correction applied to receivers based on Alice outcome.
-        6. Receivers undergo free precession under local Hamiltonians H_i = (ħω/2) Z_i.
-        7. Receivers measure in the X basis (H + Measure).
+    """Construct the N-party QCS circuit.
 
     Args:
-        times: Precession durations for [Bob, Charlie, Dave] as a list of 3 floats,
-            or a dictionary mapping node names to durations.
-        omega: Nominal angular frequency (rad/s).
-        epsilon: Controlled Preskill phase injection angle (radians).
-        alice_outcome: If pre-determined (0 or 1), applies feed-forward Z statically.
-            If None (default), dynamic if_test is used based on Alice measurement.
-        measure_receivers: Whether to add Hadamard and measurement gates on receivers.
-        measure_alice: Whether to measure Alice in the X basis.
-        include_channel_step: Whether to insert identity channel markers for receivers
-            to undergo single-pass fiber transit noise.
+        times: Precession durations t_n per receiver (dict, list or scalar).
+        omega: Clock transition angular frequency (rad/s).
+        epsilon: Common-mode Preskill phase (D9 worst-case model); signal -> cos(wt - 2 eps).
+        alice_outcome: If 0/1, apply feed-forward statically; None -> dynamic `if_test`.
+        measure_receivers: Add H + measurement on receivers.
+        measure_alice: Measure Alice in the X basis.
+        include_channel_step: Insert fibre transit noise (when `noise` is given).
+        num_parties: Even number of parties N.
+        receiver_phases: Receiver -> local phase-convention offset phi_n (rad).
+        initial_state: Pure statevector (length 2^N). Defaults to |S_N>.
+        noise: Optional `QCSNoiseSpec` with explicit quantum channels.
 
     Returns:
-        QuantumCircuit: Constructed Qiskit circuit.
-
-    Raises:
-        ValueError: If times list does not contain 1, 3, or 4 elements.
+        QuantumCircuit with N qubits and N classical bits (clbit k = party k).
     """
-    if isinstance(times, dict):
-        t_b = times.get("Bob", 0.0)
-        t_c = times.get("Charlie", 0.0)
-        t_d = times.get("Dave", 0.0)
-    elif isinstance(times, (list, tuple)):
-        if len(times) == 1:
-            t_b = t_c = t_d = float(times[0])
-        elif len(times) == 3:
-            t_b, t_c, t_d = [float(t) for t in times]
-        elif len(times) == 4:
-            # First element is Alice (no precession), then B, C, D
-            _, t_b, t_c, t_d = [float(t) for t in times]
-        else:
-            raise ValueError("times list must contain 1, 3, or 4 elements.")
-    else:
-        t_b = t_c = t_d = float(times)
+    names = party_names(num_parties)
+    receivers = names[1:]
+    t_n = _resolve_times(times, receivers)
+    phases = receiver_phases or {}
 
-    qr = QuantumRegister(4, name="q")
-    cr = ClassicalRegister(4, name="c")
+    qr = QuantumRegister(num_parties, name="q")
+    cr = ClassicalRegister(num_parties, name="c")
     qc = QuantumCircuit(qr, cr)
 
-    # 1. State preparation in total-spin singlet
-    psi = four_qubit_supersinglet_vector()
+    gate_err = None
+    if noise is not None and noise.gate_error > 0:
+        from qcs_simulation.core.noise import build_gate_error
+        gate_err = build_gate_error(noise.gate_error)
+
+    def gate(name: str, q: int, *params):
+        getattr(qc, name)(*params, qr[q])
+        if gate_err is not None:
+            qc.append(gate_err, [qr[q]])
+
+    psi = supersinglet_vector(num_parties) if initial_state is None else np.asarray(initial_state)
     qc.initialize(psi, qr)
 
-    # 1b. Single-pass optical fiber transit and memory interface (receiver qubits)
-    if include_channel_step:
-        for q_idx in [1, 2, 3]:
-            qc.id(qr[q_idx])
+    # Fibre transit of the receivers' flying qubits
+    if noise is not None and include_channel_step:
+        for k, r in enumerate(receivers, start=1):
+            err = noise.transit_error(r)
+            if err is not None:
+                qc.append(err, [qr[k]])
 
-    # 2. Controlled Preskill phase injection (uncalibrated reference frame)
+    # Worst-case common-mode Preskill phase (Appendix D9)
     if epsilon != 0.0:
         qc.rz(2.0 * epsilon, qr[0])
 
-    # 3. Alice measurement in X basis (Hadamard -> computational basis)
+    # Alice's own memory: she stores her qubit until her measurement at T0
+    if noise is not None:
+        err = noise.dwell_error(names[0])
+        if err is not None:
+            qc.append(err, [qr[0]])
+
     if measure_alice:
-        qc.h(qr[0])
+        gate("h", 0)
         qc.measure(qr[0], cr[0])
 
-    # 4. Feed-forward conditional Z correction:
-    # If Alice obtained |-> (bit = 1), applying Z on receivers restores the + phase
+    # Feed-forward Z correction (equivalent to a classical sign correction)
     if alice_outcome is not None:
         if alice_outcome == 1:
-            for q_idx in [1, 2, 3]:
-                qc.z(qr[q_idx])
+            for k in range(1, num_parties):
+                gate("z", k)
     elif measure_alice:
-        # Dynamic circuit condition in Qiskit evaluated per shot by AerSimulator
         with qc.if_test((cr[0], 1)):
-            qc.z(qr[1])
-            qc.z(qr[2])
-            qc.z(qr[3])
+            for k in range(1, num_parties):
+                qc.z(qr[k])
+        if gate_err is not None:
+            for k in range(1, num_parties):  # error of the (possibly applied) local Z gate
+                qc.append(gate_err, [qr[k]])
 
-    # 5. Free precession under local oscillators: Rz(omega * t)
-    # Note: Rz(phi) = exp(-i phi/2 Z)
-    if t_b != 0.0:
-        qc.rz(omega * t_b, qr[1])
-    if t_c != 0.0:
-        qc.rz(omega * t_c, qr[2])
-    if t_d != 0.0:
-        qc.rz(omega * t_d, qr[3])
+    for k, r in enumerate(receivers, start=1):
+        if noise is not None:
+            err = noise.dwell_error(r)
+            if err is not None:
+                qc.append(err, [qr[k]])
+        angle = omega * t_n[r] + phases.get(r, 0.0)
+        if angle != 0.0:
+            gate("rz", k, angle)
 
-    # 6. Receiver measurements in X basis
     if measure_receivers:
-        for q_idx in [1, 2, 3]:
-            qc.h(qr[q_idx])
-            qc.measure(qr[q_idx], cr[q_idx])
-
+        for k in range(1, num_parties):
+            gate("h", k)
+            qc.measure(qr[k], cr[k])
     return qc
+
+
+def simulate_qcs_shots(
+    times: TimesLike,
+    shots: int,
+    state: Optional[np.ndarray] = None,
+    seed: Optional[int] = None,
+    num_parties: int = 4,
+    **circuit_kwargs,
+) -> np.ndarray:
+    """Run the QCS circuit and return per-shot bits, shape (shots, N) with column k = party k.
+
+    A mixed resource state rho (2-D array) is simulated exactly by eigendecomposition
+    rho = sum_i p_i |v_i><v_i|: shots are split multinomially over the eigenvectors and each
+    eigenvector runs as a pure-state circuit (keeps the statevector method and `if_test`).
+
+    Args:
+        times: Precession durations per receiver.
+        shots: Number of copies M.
+        state: None (|S_N>), a statevector, or a density matrix.
+        seed: Seed for the multinomial split, the simulator and the shuffle.
+        num_parties: N.
+        **circuit_kwargs: Passed to `build_qcs_circuit`.
+    """
+    rng = np.random.default_rng(seed)
+    if state is None or np.asarray(state).ndim == 1:
+        components = [(1.0, state)]
+    else:
+        rho = np.asarray(state)
+        rho = 0.5 * (rho + rho.conj().T)
+        evals, evecs = np.linalg.eigh(rho)
+        keep = evals > 1e-12
+        probs = evals[keep] / evals[keep].sum()
+        components = list(zip(probs, evecs[:, keep].T))
+    counts = rng.multinomial(shots, [p for p, _ in components])
+    sim = AerSimulator(seed_simulator=int(rng.integers(0, 2**31 - 1)))
+    blocks = []
+    for (p, vec), n in zip(components, counts):
+        if n == 0:
+            continue
+        qc = build_qcs_circuit(times, num_parties=num_parties, initial_state=vec, **circuit_kwargs)
+        mem = sim.run(qc, shots=int(n), memory=True).result().get_memory()
+        arr = np.array([list(s.replace(" ", "")) for s in mem], dtype=np.int8)[:, ::-1]
+        blocks.append(arr[:, :num_parties])
+    bits = np.concatenate(blocks, axis=0)
+    rng.shuffle(bits, axis=0)
+    return bits

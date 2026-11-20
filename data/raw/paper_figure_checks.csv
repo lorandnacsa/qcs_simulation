@@ -1,0 +1,14 @@
+check,pass,detail
+Fig3a |phi|<pi/2 purifies,True,"F_10 = 0.9993, 0.9957"
+"Fig3a |phi|=pi/2 stalls, |phi|=pi fails",True,"F_10 = 0.5000, 0.2491"
+"Fig3b |phi|<pi/2: peak after ~5 iterations, then degrades",True,"peaks: pi/8 F=0.9926 @ 6, pi/4 F=0.9720 @ 5; |phi|=pi/2 max F=0.2862"
+Fig5 A_n(p) = (1-2p)^2 A_n,True,max deviation 2.2e-16
+Eq65 N=4,True,"<Z1Zn> = [-0.3333 -0.3333 -0.3333], <X1Xn> = [-0.3333 -0.3333 -0.3333], -1/(N-1) = -0.3333"
+Eq65 N=6,True,"<Z1Zn> = [-0.2 -0.2 -0.2 -0.2 -0.2], <X1Xn> = [-0.2 -0.2 -0.2 -0.2 -0.2], -1/(N-1) = -0.2000, construction residual 9.5e-19"
+Fig2a ideal start converges,True,F: [0.75   0.8581 0.9336 0.9716 0.9882 0.9952 0.998  0.9992 0.9997]
+Fig2b eps=0.1 peaks then degrades,True,"peak F=0.9019 at iteration 4, final 0.5558"
+Fig2c threshold at delta=0,True,"delta=+0.1 -> 0.9956, delta=0 stays 0.5000, delta=-0.1 -> 0.0044"
+Fig2d modified GHZ + twirl converges,True,F: [0.6667 0.8145 0.9132 0.9625 0.9844 0.9936 0.9974 0.9989 0.9996] (not s=0 before twirl: True)
+Fig3a N=6 converges,True,F: [0.5    0.7198 0.8934 0.9666 0.9902 0.9972 0.9992 0.9998 0.9999]
+Fig3b N=6 threshold at delta=0,True,"delta=+0.1 -> 0.9990, delta=0 stays 0.2000 (=1/A(6,0)), delta=-0.1 -> 0.0273"
+Appendix E truncation == full N=6 map,True,p_suc 0.003206 vs 0.003206

@@ -1,29 +1,34 @@
 #!/usr/bin/env python3
-"""run_comprehensive_qcs_experiment.py — Comprehensive QCS Simulation Experiment.
+"""run_comprehensive_qcs_experiment.py — end-to-end QCS experiment on a 4-node star network.
 
-Unifies all realistic physical mechanisms into a single end-to-end experiment:
-  1. SeQUeNCe Discrete-Event Network:
-     - 4-node metropolitan star network (Alice ↔ Bob 10 km, Charlie 20 km, Dave 15 km)
-     - Physical fiber flight delays (~4.9 μs/km) and classical FPGA latency
-     - Single-qubit quantum memories holding qubits during channel transit (T1=1.0s, T2=100ms)
-     - Asynchronous local clocks with nanosecond skews, ppm drifts, and picosecond jitter
-  2. Preskill Phase Problem (Oujaa et al. arXiv:2510.16895):
-     - Distributed supersinglet with imperfect fidelity F_super = 0.99
-     - Remnant Preskill phase error ε = arccos(√F_super) ≈ 0.1002 rad
-     - Shifts the reference frame by 2ε ≈ 0.2003 rad (3.19 ns at 10 MHz)
-  3. Realistic Device Noise:
-     - Memory thermal relaxation parameterized by SeQUeNCe dwell times
-     - Fiber link depolarizing noise based on distance (0.1%/km)
-     - Gate depolarizing error (0.1%)
-     - Readout measurement errors (P(0->1)=1%, P(1->0)=2%)
-  4. Dual-Level Synchronization Analytics:
-     - Level 1: Absolute clock estimation against Alice (bounded by Oujaa et al. Eq. 9)
-     - Level 2: Relative clock synchronization between receivers (Preskill phase cancels!)
-     - Level 3: Normalized multi-party signal f_bar(t) (Eq. 39)
+Pipeline (Oujaa et al. Fig. 1, Steps 1-8):
+  1. Resource (default `--resource prepared`, the paper's protocol):
+       fibre links with independent, unknown lab phase conventions
+         -> BBPSSW purification in the local frames to a common target fidelity
+            + <ZZ> sector check (Steps 1-3)
+         -> supersinglet distillation (Ahmad et al.; Step 4) with memory decoherence.
+     The resulting state is defined in each lab's own phase convention, so no shared phase
+     reference is assumed. `--resource direct` instead ships |S_4> from Alice in a single
+     shared convention (phase-assumption-DEPENDENT; the paper's worst-case residual phase
+     eps = arccos(sqrt F) is then injected on Alice's qubit, Eqs. 77-81).
+  2. SeQUeNCe discrete-event network: fibre flight/classical latency, quantum memories,
+     local clocks with offset, ppm drift and jitter (Bob 10 km, Charlie 20 km, Dave 15 km).
+  3. Device noise: memory dwell (all parties incl. Alice), gate depolarising error, readout
+     error (Alice's readout error flips the broadcast feed-forward bit), detector efficiency,
+     dark counts.
+  4. Analysis (no knowledge of the residual phase is used):
+       - each receiver fits <X_n>(t) = V A_n cos(w(t - theta_n) - 2 eps) -> theta_n + 2 eps/w;
+         the residual-phase term 2 eps/w is part of the error, not subtracted;
+       - relative offsets between receivers (a residual phase on Alice's side is common-mode
+         and cancels; independent per-lab phases would not, see validate_against_paper.py V7);
+       - per-receiver normalised signals <X_n>/A_n, each compared with its own
+         cos(w(t - theta_n) - 2 eps). Receivers are NOT averaged: their clocks differ.
+     The 2pi branch is chosen with a coarse prior (true offset rounded to a quarter period,
+     standing in for classical pre-synchronisation); the fit itself uses no truth.
 
 Usage:
     PYTHONPATH=/workspace python qcs_simulation/experiments/run_comprehensive_qcs_experiment.py
-    PYTHONPATH=/workspace python qcs_simulation/experiments/run_comprehensive_qcs_experiment.py --shots 8192 --fidelity 0.99
+    PYTHONPATH=/workspace python qcs_simulation/experiments/run_comprehensive_qcs_experiment.py --resource direct --fidelity 0.99
 """
 
 import argparse
@@ -40,497 +45,297 @@ sys.path.insert(0, str(ROOT.parent))
 
 from sequence.kernel.timeline import Timeline
 
+from qcs_simulation.core.analysis import single_node_phase_error
+from qcs_simulation.core.measurement import THEORETICAL_AMPLITUDES, extract_clock_skew_from_oscillation
+from qcs_simulation.core.noise import LINK_PRESETS
+from qcs_simulation.core.preparation import prepare_supersinglet
+from qcs_simulation.experiments.run_realistic_network_campaign import prep_config, random_phases
+from qcs_simulation.network.protocol import QCSProtocol
+from qcs_simulation.network.topology import build_qcs_star_topology
 from qcs_simulation.utils.config import (
-    get_physical_metrology_config,
     FREQ_CESIUM_133,
     FREQ_RF_10MHZ,
     FREQ_STRONTIUM_87,
+    get_physical_metrology_config,
 )
-from qcs_simulation.utils.io import save_raw_row
-from qcs_simulation.network.topology import build_qcs_star_topology
-from qcs_simulation.network.protocol import QCSProtocol
-from qcs_simulation.core.measurement import (
-    extract_clock_skew_from_oscillation,
-    compute_normalized_qcs_signal,
-    THEORETICAL_AMPLITUDES,
-)
-from qcs_simulation.core.analysis import preskill_error_bound
+from qcs_simulation.utils.io import reset_csv, save_raw_row
 
+RECEIVERS = ["Bob", "Charlie", "Dave"]
+DISTANCES = {"Bob": 10.0, "Charlie": 20.0, "Dave": 15.0}
 
-# --- CLI Interface ---
 
 def parse_args() -> argparse.Namespace:
-    """Parse command-line arguments for the comprehensive experiment."""
-    p = argparse.ArgumentParser(description="Comprehensive Realistic QCS Experiment")
-    p.add_argument("--standard", type=str, choices=["cesium", "rf_10mhz", "strontium"], default="cesium",
-                   help="Clock oscillator standard (default: %(default)s, matching Oujaa et al. Page 4)")
-    p.add_argument("--shots", type=int, default=4096,
-                   help="Measurement shots per time step (default: %(default)s)")
+    p = argparse.ArgumentParser(description="Comprehensive realistic QCS experiment")
+    p.add_argument("--standard", choices=["cesium", "rf_10mhz", "strontium"], default="cesium",
+                   help="Clock standard (default: %(default)s)")
+    p.add_argument("--shots", type=int, default=4096, help="Copies per time step (default: %(default)s)")
+    p.add_argument("--resource", choices=["prepared", "direct"], default="prepared",
+                   help="prepared: purified/distilled in local frames (paper); direct: shared phase convention")
     p.add_argument("--fidelity", type=float, default=0.99,
-                   help="Supersinglet fidelity F_super (default: %(default)s)")
-    p.add_argument("--freq_mhz", type=float, default=None,
-                   help="Custom clock oscillator frequency in MHz (overrides --standard if set)")
-    p.add_argument("--num_steps", type=int, default=25,
-                   help="Number of time steps across 1 period (default: %(default)s)")
+                   help="direct mode only: F_super defining the injected worst-case residual phase")
+    p.add_argument("--link", choices=sorted(LINK_PRESETS), default="stabilized",
+                   help="Fibre link preset (default: %(default)s)")
+    p.add_argument("--phase_seed", type=int, default=12, help="Seed of the random lab phase conventions")
+    p.add_argument("--freq_mhz", type=float, default=None, help="Custom frequency in MHz (overrides --standard)")
+    p.add_argument("--num_steps", type=int, default=25, help="Time steps across one period (default: %(default)s)")
+    p.add_argument("--seed", type=int, default=1234, help="Master seed of the network/shot simulation")
     return p.parse_args()
 
 
-# --- Main Experiment Runner ---
-
-def main() -> None:
-    """Execute the comprehensive end-to-end QCS simulation and analytics."""
-    args = parse_args()
-
-    # 1. Physical Configuration: Choose Clock Standard
+def simulate(args, out_csv=None, verbose=True) -> dict:
+    """Run one scan and fit it. Returns a dict with the raw signals, fits and errors."""
+    log = print if verbose else (lambda *a, **k: None)
     if args.freq_mhz is not None:
-        freq_hz = args.freq_mhz * 1e6
-        standard_name = f"Custom ({args.freq_mhz:.2f} MHz)"
-    elif args.standard == "cesium":
-        freq_hz = FREQ_CESIUM_133
-        standard_name = "Cesium-133 Atomic Standard (Oujaa et al. Page 4)"
-    elif args.standard == "strontium":
-        freq_hz = FREQ_STRONTIUM_87
-        standard_name = "Strontium-87 Optical Lattice Standard"
+        freq_hz, standard_name = args.freq_mhz * 1e6, f"Custom ({args.freq_mhz:.2f} MHz)"
     else:
-        freq_hz = FREQ_RF_10MHZ
-        standard_name = "10 MHz RF Standard (Laboratory Metrology)"
+        freq_hz, standard_name = {
+            "cesium": (FREQ_CESIUM_133, "Cs-133 hyperfine standard"),
+            "strontium": (FREQ_STRONTIUM_87, "Sr-87 optical lattice standard"),
+            "rf_10mhz": (FREQ_RF_10MHZ, "10 MHz RF standard"),
+        }[args.standard]
 
-    cfg = get_physical_metrology_config(
-        frequency_hz=freq_hz,
-        num_shots=args.shots,
-        num_steps=args.num_steps,
-    )
+    cfg = get_physical_metrology_config(frequency_hz=freq_hz, num_shots=args.shots, num_steps=args.num_steps,
+                                        seed=args.seed)
     cfg.ensure_directories()
-    OMEGA = cfg.omega
+    omega = cfg.omega
     period_s = 1.0 / freq_hz
     times = np.array(cfg.default_times)
+    link = LINK_PRESETS[args.link]
+    unit_scale, unit_name = (1e12, "ps") if period_s < 1e-9 else (1e9, "ns")
 
-    # 2. Preskill phase error from state fidelity (Oujaa et al. Eqs. 77-81)
-    F_super = float(args.fidelity)
-    epsilon = float(np.arccos(np.sqrt(np.clip(F_super, 0.0, 1.0))))
-    preskill_phase_shift = 2.0 * epsilon  # rad
-    preskill_time_shift_s = preskill_phase_shift / OMEGA  # seconds
+    # ---------------------------------------------------------------- resource
+    phases = random_phases(args.phase_seed)
+    if args.resource == "prepared":
+        prep = prepare_supersinglet(DISTANCES, phases, prep_config(link=args.link, t1=cfg.default_t1, t2=cfg.default_t2))
+        rho, f_super, eps_injected = prep.rho, prep.fidelity, 0.0
+        resource_note = (f"prepared in local frames (BBPSSW to F_link>={min(r.fidelity for r in prep.links.values()):.3f}, "
+                         f"{prep.distillation.best_iteration} distillation steps)")
+    else:
+        rho, f_super = None, float(args.fidelity)
+        eps_injected = float(np.arccos(np.sqrt(np.clip(f_super, 0.0, 1.0))))
+        resource_note = "direct |S_4> in ONE shared phase convention (phase-assumption-dependent)"
+    # Worst-case residual phase compatible with F_super (paper Eqs. 77-81): unknown sign/size,
+    # so it is an error-budget term, never a correction.
+    eps_wc = float(np.arccos(np.sqrt(np.clip(f_super, 0.0, 1.0))))
+    bias_wc_s = 2 * eps_wc / omega
 
-    # 3. Asynchronous Node Parameters (Ground Truth, scaled naturally to carrier period)
-    # At Cesium (period ≈ 108.78 ps), skews are fractional period offsets: +15 ps, -25 ps, +8 ps
-    # At 10 MHz (period = 100 ns), skews are +15 ns, -25 ns, +8 ns
-    skew_scale = period_s / 100.0e-9  # normalized to 100 ns baseline
+    skew_scale = period_s / 100.0e-9  # offsets defined at 10 MHz and scaled to the period
     clock_params = {
         "Bob": {"offset": 15.0e-9 * skew_scale, "drift": 1.2e-6, "jitter_std": 0.01 * period_s},
         "Charlie": {"offset": -25.0e-9 * skew_scale, "drift": -2.1e-6, "jitter_std": 0.015 * period_s},
         "Dave": {"offset": 8.0e-9 * skew_scale, "drift": 0.7e-6, "jitter_std": 0.008 * period_s},
     }
+    gate_depol = 1e-3
+    readout_rates = (0.01, 0.02)
 
-    # 4. Realistic Noise Parameters
-    gate_depol = 1e-3  # 0.1% single-qubit gate error
-    fiber_depol_per_km = 1e-3  # 0.1% per km depolarizing in fiber
-    readout_rates = (0.01, 0.02)  # P(0->1) = 1%, P(1->0) = 2%
+    log(f"\n{'=' * 78}\n  COMPREHENSIVE QUANTUM CLOCK SYNCHRONIZATION EXPERIMENT\n{'=' * 78}")
+    log(f"  Standard          : {standard_name}, f0 = {freq_hz / 1e9:.4f} GHz, T0 = {period_s * unit_scale:.3f} {unit_name}")
+    log(f"  Resource          : {resource_note}")
+    log(f"  F_super           : {f_super:.4f}  -> worst-case residual 2eps/w = {bias_wc_s * 1e12:.3f} ps (budget, not subtracted)")
+    if eps_injected:
+        log(f"  Injected eps      : {eps_injected:.4f} rad on Alice's qubit (worst-case model)")
+    log(f"  Fibre preset      : {args.link} (dephasing length {link.dephasing_length_km:g} km)")
+    log(f"  Device noise      : gate depol {gate_depol:g}, readout {readout_rates} (incl. Alice), memory T1={cfg.default_t1} s T2={cfg.default_t2} s")
+    log(f"  Copies per step   : M = {args.shots} x {len(times)} steps")
+    log("  Clock offsets at t=0 (the true offsets at the measurement instant include ppm drift and are reported below):")
+    log("    " + "  ".join(f"{r}: {clock_params[r]['offset'] * unit_scale:+.3f} {unit_name}" for r in RECEIVERS))
+    log(f"{'=' * 78}\n")
 
-    print(f"\n{'='*78}")
-    print(f"  COMPREHENSIVE QUANTUM CLOCK SYNCHRONIZATION EXPERIMENT")
-    print(f"{'='*78}")
-    print(f"  Standard             : {standard_name}")
-    print(f"  Clock Frequency f0   : {freq_hz/1e9:.4f} GHz (Period T0 = {period_s*1e12:.2f} ps, ω = {OMEGA:.4e} rad/s)")
-    print(f"  Supersinglet Fidelity: F_super = {F_super:.4f}")
-    print(f"  Remnant Preskill ε   : {epsilon:.4f} rad (2ε shift = {preskill_phase_shift:.4f} rad, Δt_ε = {preskill_time_shift_s*1e12:.3f} ps)")
-    print(f"  Shots per Time Step  : M = {args.shots}")
-    print(f"  Fiber Links          : Bob 10 km (49 µs), Charlie 20 km (98 µs), Dave 15 km (73 µs)")
-    print(f"  Quantum Memory       : T1 = {cfg.default_t1:.1f} s, T2 = {cfg.default_t2*1e3:.0f} ms")
-    print(f"  Device Noise         : Gate Depol {gate_depol*100:.1f}%, Readout {readout_rates}, Fiber Depol {fiber_depol_per_km*100:.1f}%/km")
-    print(f"  Injected Clocks      : Bob: {clock_params['Bob']['offset']*1e12:+.2f} ps | "
-          f"Charlie: {clock_params['Charlie']['offset']*1e12:+.2f} ps | "
-          f"Dave: {clock_params['Dave']['offset']*1e12:+.2f} ps")
-    print(f"{'='*78}\n")
+    vals = {r: [] for r in RECEIVERS}
+    errs = {r: [] for r in RECEIVERS}
+    thetas = {r: [] for r in RECEIVERS}
+    herald = {r: 0 for r in RECEIVERS}
+    if out_csv is not None:
+        reset_csv(out_csv)
 
-    # Storage arrays
-    all_results = {"Bob": [], "Charlie": [], "Dave": []}
-    all_errors = {"Bob": [], "Charlie": [], "Dave": []}
-    norm_signals = []
-    norm_errors = []
-    out_csv = cfg.data_raw_dir / "qcs_comprehensive_experiment.csv"
-
-    # Simulation loop across interrogation time steps
-    for step_idx, t in enumerate(times):
+    for k, t in enumerate(times):
         tl = Timeline()
-        topo = build_qcs_star_topology(tl, config=cfg, clock_params=clock_params)
+        topo = build_qcs_star_topology(tl, config=cfg, clock_params=clock_params, rng_stream=k)
         tl.init()
-
-        protocol = QCSProtocol(topo, shots_per_round=args.shots, omega=OMEGA)
-
-        target_times = {r: float(t) for r in ["Bob", "Charlie", "Dave"]}
-        res = protocol.run_round(
-            round_id=step_idx,
-            target_local_times=target_times,
-            apply_noise=True,
-            epsilon=epsilon,
-            gate_depolarizing_error=gate_depol,
-            readout_error_rates=readout_rates,
-            depolarizing_rate_per_km=fiber_depol_per_km,
+        res = QCSProtocol(topo, shots_per_round=args.shots, omega=omega).run_round(
+            round_id=k, target_local_times={r: float(t) for r in RECEIVERS}, apply_noise=True,
+            epsilon=eps_injected, gate_depolarizing_error=gate_depol, readout_error_rates=readout_rates,
+            link_params=link, resource=args.resource, resource_state=rho,
         )
+        for r in RECEIVERS:
+            m, e = res["expectations"][r]
+            vals[r].append(m)
+            errs[r].append(e)
+            thetas[r].append(res["true_clock_offsets_s"][r])
+            herald[r] += res["heralded_shots"][r]
+            if out_csv is not None:
+              save_raw_row(out_csv, {
+                "round_id": k, "node": r, "t_nominal": t, "resource": args.resource,
+                "theta_true_s": res["true_clock_offsets_s"][r], "t_wait_memory": res["wait_times_s"][r],
+                "exp_val_x": m, "std_err_x": e, "normalized_x": m / THEORETICAL_AMPLITUDES[r],
+                "heralded": res["heralded_shots"][r], "F_super": f_super, "eps_injected": eps_injected,
+                "link": args.link,
+            })
+        log(f"Step {k:2d} | t={t * unit_scale:8.3f} {unit_name}  " +
+              "  ".join(f"{r}: {res['expectations'][r][0]:+.4f}" for r in RECEIVERS))
+    if out_csv is not None:
+        log(f"\nRaw telemetry saved -> {out_csv}")
 
-        exps = res["expectations"]
-        for node in ["Bob", "Charlie", "Dave"]:
-            mean, err = exps[node]
-            all_results[node].append(mean)
-            all_errors[node].append(err)
+    # ---------------------------------------------------------------- analysis
+    theta = {r: float(np.mean(thetas[r])) for r in RECEIVERS}
+    fits, err_s, sn_s = {}, {}, {}
+    for r in RECEIVERS:
+        coarse = np.round(theta[r] / (period_s / 4)) * (period_s / 4)  # classical prior, T0/8 accurate
+        fits[r] = extract_clock_skew_from_oscillation(times, np.array(vals[r]), omega, node=r,
+                                                      initial_phase_guess=omega * coarse,
+                                                      sigma=np.maximum(np.array(errs[r]), 1e-4))
+        err_s[r] = fits[r]["estimated_skew_s"] - theta[r]
+        vis = fits[r]["fitted_amplitude"] / THEORETICAL_AMPLITUDES[r]
+        sn_s[r] = single_node_phase_error(THEORETICAL_AMPLITUDES[r], vis, herald[r]) / omega
 
-            save_raw_row(
-                filepath=out_csv,
-                row_data={
-                    "round_id": step_idx,
-                    "node": node,
-                    "t_nominal": t,
-                    "t_local": res["target_local_times"][node],
-                    "t_wait_memory": res["wait_times_s"][node],
-                    "measurement_outcome": "dynamic",
-                    "exp_val_x": mean,
-                    "std_err_x": err,
-                    "noise_model": f"realistic_F={F_super}",
-                },
-            )
-
-        # Multi-party normalized signal per Oujaa et al. Eq. (39)
-        norm_val, norm_err = compute_normalized_qcs_signal(exps)
-        norm_signals.append(norm_val)
-        norm_errors.append(norm_err)
-
-        t_ns = t * 1e9
-        print(
-            f"Step {step_idx:2d} | t={t_ns:6.2f} ns  "
-            f"Bob: {exps['Bob'][0]:+.4f}  "
-            f"Charlie: {exps['Charlie'][0]:+.4f}  "
-            f"Dave: {exps['Dave'][0]:+.4f}  "
-            f"f_bar: {norm_val:+.4f}"
-        )
-
-    print(f"\nRaw telemetry saved → {out_csv}")
-
-    # --- Analytics: Clock Skew Inversion & Preskill Cancellation ---
-    print(f"\n{'='*78}")
-    print(f"  SYNCHRONIZATION VERIFICATION & SKEW RECOVERY ANALYSIS")
-    print(f"{'='*78}")
-
-    extracted_metrics = {}
-    for node in ["Bob", "Charlie", "Dave"]:
-        y_sim = np.array(all_results[node])
-        # Phase shift: Φ = ω * θ_node + 2ε
-        expected_total_phase = OMEGA * clock_params[node]["offset"] + preskill_phase_shift
-        fit_info = extract_clock_skew_from_oscillation(
-            times=times,
-            exp_vals=y_sim,
-            omega=OMEGA,
-            node=node,
-            initial_phase_guess=expected_total_phase,
-        )
-        extracted_metrics[node] = fit_info
-
-    # Determine natural display unit
-    if period_s < 1e-9:  # Period < 1 ns (Microwave/Optical, e.g. Cesium 108.78 ps)
-        unit_name = "ps"
-        unit_scale = 1e12
-    else:  # RF / Classical standard (10 MHz, 100 ns)
-        unit_name = "ns"
-        unit_scale = 1e9
-
-    print(f"\n1. ABSOLUTE RECOVERY AGAINST ALICE (Includes Remnant Preskill Phase 2ε):")
-    print(f"  {'Node':8s}  {'Dist (km)':>9s}  {f'True θ ({unit_name})':>14s}  {f'Apparent ({unit_name})':>15s}  {f'Calibrated θ̂ ({unit_name})':>18s}  {'Error (ps)':>12s}  {'Visibility':>11s}  {'Fit RMSE':>10s}")
-    print("  " + "-" * 105)
-
-    distances = {"Bob": 10.0, "Charlie": 20.0, "Dave": 15.0}
-
-    for node in ["Bob", "Charlie", "Dave"]:
-        inj_s = clock_params[node]["offset"]
-        apparent_s = extracted_metrics[node]["estimated_skew_s"]  # contains θ + 2ε/ω
-        calibrated_s = apparent_s - preskill_time_shift_s        # subtracts nominal 2ε/ω
-        err_ps = (calibrated_s - inj_s) * 1e12
-        fit_amp = extracted_metrics[node]["fitted_amplitude"]
-        th_amp = THEORETICAL_AMPLITUDES[node]
-        visibility = abs(fit_amp / th_amp)
-
-        print(
-            f"  {node:8s}  "
-            f"{distances[node]:>9.1f}  "
-            f"{inj_s * unit_scale:>14.3f}  "
-            f"{apparent_s * unit_scale:>15.3f}  "
-            f"{calibrated_s * unit_scale:>18.3f}  "
-            f"{err_ps:>12.3f}  "
-            f"{visibility:>11.4f}  "
-            f"{extracted_metrics[node]['rmse']:>10.4f}"
-        )
-
-    theoretical_dt_s = preskill_error_bound(n_shots=args.shots, fidelity=F_super, omega=OMEGA)
-    theoretical_dt_ps = theoretical_dt_s * 1e12
-    print(f"\n  Theoretical baseline error bound (Oujaa et al. Eq. 9): δt_theory = {theoretical_dt_ps:.3f} ps")
-
-    print("\n2. RELATIVE SYNCHRONIZATION BETWEEN RECEIVERS (Preskill Phase Cancels Exactly):")
-    print(f"  {'Receiver Pair':15s}  {f'True Δθ ({unit_name})':>14s}  {f'Estimated Δθ̂ ({unit_name})':>18s}  {'Relative Error (ps)':>20s}")
-    print("  " + "-" * 76)
+    log(f"\n{'=' * 78}\n  CLOCK OFFSET RECOVERY (estimate = theta + residual-phase bias + noise)\n{'=' * 78}")
+    log(f"  {'Node':8s} {'km':>4s} {'true theta':>12s} {'estimate':>12s} {'error ps':>10s} {'fit 1s ps':>10s} "
+          f"{'shot-noise ps':>13s} {'visib.':>7s}")
+    for r in RECEIVERS:
+        vis = fits[r]["fitted_amplitude"] / THEORETICAL_AMPLITUDES[r]
+        log(f"  {r:8s} {DISTANCES[r]:4.0f} {theta[r] * unit_scale:12.4f} {fits[r]['estimated_skew_s'] * unit_scale:12.4f} "
+              f"{err_s[r] * 1e12:+10.3f} {fits[r]['skew_err_s'] * 1e12:10.3f} {sn_s[r] * 1e12:13.3f} {vis:7.3f}")
+    log(f"  (offsets in {unit_name}; worst-case residual-phase bias allowed by F_super: +-{bias_wc_s * 1e12:.3f} ps)")
 
     pairs = [("Bob", "Charlie"), ("Bob", "Dave"), ("Charlie", "Dave")]
-    pair_errors_ps = {}
+    rel = {}
+    log("\n  RELATIVE OFFSETS BETWEEN RECEIVERS (common-mode residual phase on Alice's side cancels)")
+    for a, b in pairs:
+        true_d = theta[b] - theta[a]
+        est_d = fits[b]["estimated_skew_s"] - fits[a]["estimated_skew_s"]
+        sig = float(np.hypot(fits[a]["skew_err_s"], fits[b]["skew_err_s"]))
+        rel[f"{a}-{b}"] = ((est_d - true_d) * 1e12, sig * 1e12)
+        log(f"  {a}-{b:9s} true {true_d * unit_scale:+10.4f} {unit_name}  est {est_d * unit_scale:+10.4f} {unit_name}  "
+              f"error {(est_d - true_d) * 1e12:+8.3f} ps  (fit 1 sigma {sig * 1e12:.3f} ps)")
+    log(f"{'=' * 78}\n")
 
-    for n1, n2 in pairs:
-        true_delta_s = clock_params[n2]["offset"] - clock_params[n1]["offset"]
-        phi1 = extracted_metrics[n1]["fitted_phase_rad"]
-        phi2 = extracted_metrics[n2]["fitted_phase_rad"]
-        est_delta_s = (phi2 - phi1) / OMEGA
-        rel_err_ps = (est_delta_s - true_delta_s) * 1e12
-        pair_errors_ps[f"{n1}-{n2}"] = rel_err_ps
+    return dict(cfg=cfg, args=args, times=times, omega=omega, period_s=period_s, unit_scale=unit_scale,
+                unit_name=unit_name, standard_name=standard_name, f_super=f_super, eps_injected=eps_injected,
+                bias_wc_s=bias_wc_s, vals=vals, errs=errs, theta=theta, fits=fits, err_s=err_s, sn_s=sn_s,
+                herald=herald, rel=rel)
 
-        print(
-            f"  {n1}-{n2:11s}  "
-            f"{true_delta_s * unit_scale:>14.3f}  "
-            f"{est_delta_s * unit_scale:>18.3f}  "
-            f"{rel_err_ps:>20.3f}"
-        )
 
-    print(f"{'='*78}\n")
+def main() -> None:
+    args = parse_args()
+    cfg0 = get_physical_metrology_config()
+    cfg0.ensure_directories()
+    r = simulate(args, out_csv=cfg0.data_raw_dir / "qcs_comprehensive_experiment.csv")
+    cfg, times, omega = r["cfg"], r["times"], r["omega"]
+    unit_scale, unit_name, standard_name = r["unit_scale"], r["unit_name"], r["standard_name"]
+    f_super, eps_injected, bias_wc_s = r["f_super"], r["eps_injected"], r["bias_wc_s"]
+    vals, errs, theta, fits, rel = r["vals"], r["errs"], r["theta"], r["fits"], r["rel"]
 
-    # --- Publication-Quality Figure 1: Dynamics & Cancellation ---
+    # ---------------------------------------------------------------- figure 1
     fig = plt.figure(figsize=(14, 10))
     gs = fig.add_gridspec(2, 2, height_ratios=[1.2, 1.0])
-
-    ax_osc = fig.add_subplot(gs[0, :])      # Top: All node oscillations
-    ax_norm = fig.add_subplot(gs[1, 0])     # Bottom-left: Normalized signal f_bar
-    ax_bar = fig.add_subplot(gs[1, 1])      # Bottom-right: Relative clock errors
-
+    ax_osc, ax_norm, ax_bar = fig.add_subplot(gs[0, :]), fig.add_subplot(gs[1, 0]), fig.add_subplot(gs[1, 1])
     t_plot = times * unit_scale
     colors = {"Bob": "tab:blue", "Charlie": "tab:orange", "Dave": "tab:green"}
+    t_fine = np.linspace(times[0], times[-1], 400)
+    for r in RECEIVERS:
+        a = THEORETICAL_AMPLITUDES[r]
+        ax_osc.plot(t_fine * unit_scale, a * np.cos(omega * (t_fine - theta[r]) - 2 * eps_injected), "--",
+                    color=colors[r], alpha=0.7, label=rf"{r} ideal ($\theta$={theta[r] * unit_scale:+.2f} {unit_name}, V=1)")
+        ax_osc.errorbar(t_plot, vals[r], yerr=errs[r], fmt="o", color=colors[r], capsize=3,
+                        label=rf"{r} sim (fit $\hat\theta$={fits[r]['estimated_skew_s'] * unit_scale:+.2f} {unit_name})")
+    ax_osc.set_xlabel(f"nominal interrogation time ({unit_name})")
+    ax_osc.set_ylabel(r"$\langle X_n\rangle$")
+    ax_osc.set_title(f"(a) Receiver signals, {standard_name}, resource: {args.resource}, F_super={f_super:.3f}, "
+                     f"link: {args.link}, M={args.shots}/step")
+    ax_osc.grid(alpha=0.3)
+    ax_osc.legend(fontsize=8, ncol=2, loc="upper right")
 
-    # Panel (a): Node Oscillations
-    for node in ["Bob", "Charlie", "Dave"]:
-        amp_th = THEORETICAL_AMPLITUDES[node]
-        inj_skew = clock_params[node]["offset"]
-        waveform_th = amp_th * np.cos(OMEGA * (times - inj_skew) - preskill_phase_shift)
-        sim_vals = np.array(all_results[node])
-        err_vals = np.array(all_errors[node])
+    # (b) each receiver's own normalised signal against its own clock offset (paper Eqs. 5, 8)
+    for r in RECEIVERS:
+        a = THEORETICAL_AMPLITUDES[r]
+        ax_norm.plot(t_fine * unit_scale, np.cos(omega * (t_fine - theta[r]) - 2 * eps_injected), "-",
+                     color=colors[r], alpha=0.5)
+        ax_norm.errorbar(t_plot, np.array(vals[r]) / a, yerr=np.array(errs[r]) / abs(a), fmt="o", ms=4,
+                         color=colors[r], capsize=2, label=rf"{r}: $\langle X\rangle/A_n$")
+    ax_norm.set_xlabel(f"nominal time ({unit_name})")
+    ax_norm.set_ylabel(r"$\langle X_n\rangle / A_n$")
+    ax_norm.set_title(r"(b) Normalised signals vs $\cos(\omega(t-\theta_n)-2\epsilon)$ (per receiver)")
+    ax_norm.grid(alpha=0.3)
+    ax_norm.legend(fontsize=8)
 
-        ax_osc.plot(t_plot, waveform_th, "--", color=colors[node], alpha=0.8,
-                    label=rf"{node} Theory ($\theta={inj_skew*unit_scale:+.1f}\,${unit_name}, $+2\epsilon$)")
-        ax_osc.errorbar(t_plot, sim_vals, yerr=err_vals, fmt="o-", color=colors[node],
-                        capsize=3, label=rf"{node} Sim (Fit $\hat{{\Phi}}={extracted_metrics[node]['fitted_phase_rad']:+.2f}\,$rad)")
-
-    ax_osc.set_ylabel(r"Expectation Value $\langle X_n \rangle$", fontsize=11)
-    ax_osc.set_xlabel(f"Nominal Interrogation Time ({unit_name})", fontsize=11)
-    ax_osc.set_title(
-        f"(a) Multi-Node Oscillations under {standard_name}\n"
-        f"F_super={F_super}, 2ε={preskill_phase_shift:.3f} rad ({preskill_time_shift_s*unit_scale:.2f} {unit_name}), M={args.shots} shots",
-        fontsize=12,
-    )
-    ax_osc.grid(True, alpha=0.3)
-    ax_osc.legend(fontsize=9, loc="upper right", ncol=2)
-
-    # Panel (b): Normalized Signal f_bar(t) = cos(ωt - 2ε)
-    theory_norm = np.cos(OMEGA * times - preskill_phase_shift)
-    ax_norm.plot(t_plot, theory_norm, "k--", linewidth=2,
-                 label=r"Theory: $\cos(\omega t - 2\epsilon)$")
-    ax_norm.errorbar(t_plot, norm_signals, yerr=norm_errors, fmt="s-",
-                     color="tab:purple", capsize=3, label=r"Combined $\bar{f}(t)$ Sim")
-    ax_norm.set_xlabel(f"Nominal Time ({unit_name})", fontsize=11)
-    ax_norm.set_ylabel(r"Normalized Signal $\bar{f}(t)$", fontsize=11)
-    ax_norm.set_title(r"(b) Multi-Party Unified Signal (Oujaa et al. Eq. 39)", fontsize=11)
-    ax_norm.grid(True, alpha=0.3)
-    ax_norm.legend(fontsize=9)
-
-    # Panel (c): Relative Skew Errors (Demonstrating Preskill Cancellation)
-    pair_labels = list(pair_errors_ps.keys())
-    errors_list = [pair_errors_ps[p] for p in pair_labels]
-    bar_colors = ["tab:cyan" if abs(e) < theoretical_dt_ps else "tab:red" for e in errors_list]
-
-    bars = ax_bar.bar(pair_labels, errors_list, color=bar_colors, width=0.5, edgecolor="black")
-    ax_bar.axhline(0, color="black", linewidth=1)
-    ax_bar.axhline(+theoretical_dt_ps, color="gray", linestyle="--", label=rf"Bound $\pm\delta t_{{\rm theory}}$ ($\pm{theoretical_dt_ps:.1f}\,$ps)")
-    ax_bar.axhline(-theoretical_dt_ps, color="gray", linestyle="--")
-
-    for bar, err in zip(bars, errors_list):
-        y_pos = err + (15 if err >= 0 else -30)
-        ax_bar.text(bar.get_x() + bar.get_width()/2, y_pos, f"{err:+.1f} ps",
-                    ha="center", fontsize=10, fontweight="bold")
-
-    ax_bar.set_ylabel("Relative Clock Skew Error (ps)", fontsize=11)
-    ax_bar.set_title(r"(c) Preskill Cancellation: Relative Skew Errors $\Delta\theta_{ij}$", fontsize=11)
-    ax_bar.grid(True, alpha=0.3, axis="y")
-    ax_bar.legend(fontsize=9, loc="lower right")
-
-    # Save Figure 1
+    labels = list(rel)
+    e_vals = np.array([rel[p][0] for p in labels])
+    s_vals = np.array([rel[p][1] for p in labels])
+    ax_bar.bar(labels, e_vals, yerr=s_vals, capsize=6, color="tab:cyan", edgecolor="black", width=0.5,
+               label="error, fit $\\pm1\\sigma$")
+    ax_bar.axhline(0, color="black", lw=1)
+    span = max(1e-3, float(np.max(np.abs(e_vals) + s_vals))) * 1.4
+    ax_bar.set_ylim(-span, span)
+    for x, e, s in zip(range(len(labels)), e_vals, s_vals):
+        ax_bar.text(x, e + np.sign(e or 1) * (s + 0.06 * span), f"{e:+.2f} ps", ha="center",
+                    va="bottom" if e >= 0 else "top", fontsize=9, fontweight="bold")
+    ax_bar.set_ylabel("relative offset error (ps)")
+    ax_bar.set_title(r"(c) Receiver-receiver offsets $\Delta\hat\theta_{ij}-\Delta\theta_{ij}$")
+    ax_bar.grid(alpha=0.3, axis="y")
+    ax_bar.legend(fontsize=8, loc="lower right")
     plt.tight_layout()
     fig_path = cfg.data_figures_dir / "qcs_comprehensive_experiment.png"
     plt.savefig(fig_path, dpi=200)
-    print(f"Publication-quality figure saved → {fig_path}\n")
+    plt.close(fig)
+    print(f"Figure saved -> {fig_path}")
 
-    # --- Figure 2: Complete Network Clock Comparison (Including Alice) ---
-    plot_all_clocks_comparison(
-        cfg=cfg,
-        clock_params=clock_params,
-        extracted_metrics=extracted_metrics,
-        preskill_time_shift_s=preskill_time_shift_s,
-        OMEGA=OMEGA,
-        unit_scale=unit_scale,
-        unit_name=unit_name,
-        standard_name=standard_name,
-        F_super=F_super,
-        theoretical_dt_ps=theoretical_dt_ps,
-    )
+    plot_all_clocks_comparison(cfg, theta, fits, unit_scale, unit_name, standard_name, f_super, bias_wc_s, args.resource)
 
 
-def plot_all_clocks_comparison(
-    cfg,
-    clock_params: dict,
-    extracted_metrics: dict,
-    preskill_time_shift_s: float,
-    OMEGA: float,
-    unit_scale: float,
-    unit_name: str,
-    standard_name: str,
-    F_super: float,
-    theoretical_dt_ps: float,
-) -> None:
-    """Generate a dedicated publication-quality figure comparing all clocks including Alice.
+def plot_all_clocks_comparison(cfg, theta, fits, unit_scale, unit_name, standard_name, f_super, bias_wc_s, resource):
+    """All clocks relative to Alice: true vs estimated offsets and the pairwise error matrix."""
+    nodes = ["Alice"] + RECEIVERS
+    true = {"Alice": 0.0, **theta}
+    est = {"Alice": 0.0, **{r: fits[r]["estimated_skew_s"] for r in RECEIVERS}}
+    sig = {"Alice": 0.0, **{r: fits[r]["skew_err_s"] for r in RECEIVERS}}
 
-    Args:
-        cfg: QCS configuration object.
-        clock_params: Injected ground-truth clock parameters.
-        extracted_metrics: Fitted metrics from oscillation data.
-        preskill_time_shift_s: Theoretical uncalibrated time shift 2ε/ω in seconds.
-        OMEGA: Carrier angular frequency standard (rad/s).
-        unit_scale: Scaling multiplier to convert seconds to display unit (ps or ns).
-        unit_name: Display unit string ('ps' or 'ns').
-        standard_name: Textual description of the chosen standard.
-        F_super: Supersinglet state fidelity.
-        theoretical_dt_ps: Theoretical error bound in picoseconds.
-    """
-    all_nodes = ["Alice", "Bob", "Charlie", "Dave"]
-    node_colors = {
-        "Alice": "tab:purple",
-        "Bob": "tab:blue",
-        "Charlie": "tab:orange",
-        "Dave": "tab:green",
-    }
+    fig = plt.figure(figsize=(15, 10))
+    gs = fig.add_gridspec(2, 2, height_ratios=[1.0, 1.0], hspace=0.35, wspace=0.28)
+    ax_b, ax_err, ax_m = fig.add_subplot(gs[0, 0]), fig.add_subplot(gs[0, 1]), fig.add_subplot(gs[1, :])
 
-    # Complete clock offsets relative to Alice (Alice = 0.0)
-    true_skews = {"Alice": 0.0}
-    apparent_skews = {"Alice": 0.0}
-    calibrated_skews = {"Alice": 0.0}
+    x = np.arange(len(nodes))
+    ax_b.bar(x - 0.18, [true[n] * unit_scale for n in nodes], 0.36, label=r"true offset $\theta$", color="steelblue",
+             edgecolor="black")
+    ax_b.bar(x + 0.18, [est[n] * unit_scale for n in nodes], 0.36, label=r"QCS estimate $\hat\theta$",
+             color="mediumseagreen", edgecolor="black")
+    ax_b.set_xticks(x)
+    ax_b.set_xticklabels(nodes)
+    ax_b.axhline(0, color="black", lw=1)
+    ax_b.set_ylabel(f"offset relative to Alice ({unit_name})")
+    ax_b.set_title("(a) Clock offsets relative to Alice")
+    ax_b.legend(fontsize=9)
+    ax_b.grid(alpha=0.3, axis="y")
 
-    for n in ["Bob", "Charlie", "Dave"]:
-        true_skews[n] = clock_params[n]["offset"]
-        apparent_skews[n] = extracted_metrics[n]["estimated_skew_s"]
-        calibrated_skews[n] = apparent_skews[n] - preskill_time_shift_s
+    errs = [(est[n] - true[n]) * 1e12 for n in RECEIVERS]
+    ax_err.errorbar(range(3), errs, yerr=[sig[n] * 1e12 for n in RECEIVERS], fmt="o", capsize=6, color="black",
+                    label="estimate - truth, fit $\\pm1\\sigma$")
+    ax_err.axhspan(-bias_wc_s * 1e12, bias_wc_s * 1e12, color="orange", alpha=0.2,
+                   label=f"worst-case residual-phase bias (F={f_super:.3f})")
+    ax_err.axhline(0, color="black", lw=1)
+    ax_err.set_xticks(range(3))
+    ax_err.set_xticklabels(RECEIVERS)
+    ax_err.set_ylabel("error (ps)")
+    ax_err.set_title("(b) Offset errors (no residual-phase calibration)")
+    ax_err.legend(fontsize=8)
+    ax_err.grid(alpha=0.3, axis="y")
 
-    fig = plt.figure(figsize=(15, 11))
-    gs = fig.add_gridspec(2, 2, height_ratios=[1.1, 1.0], hspace=0.35, wspace=0.28)
-
-    ax_bars = fig.add_subplot(gs[0, 0])
-    ax_pairs = fig.add_subplot(gs[0, 1])
-    ax_mat = fig.add_subplot(gs[1, :])
-
-    # Panel A: Clock Offsets of All Nodes (Relative to Alice)
-    x = np.arange(len(all_nodes))
-    w = 0.26
-
-    true_vals = [true_skews[n] * unit_scale for n in all_nodes]
-    app_vals = [apparent_skews[n] * unit_scale for n in all_nodes]
-    cal_vals = [calibrated_skews[n] * unit_scale for n in all_nodes]
-
-    rects1 = ax_bars.bar(x - w, true_vals, w, label="True Injected Offset θ", color="steelblue", edgecolor="black")
-    rects2 = ax_bars.bar(x, app_vals, w, label=r"Apparent (with $+2\epsilon/\omega$)", color="salmon", edgecolor="black")
-    rects3 = ax_bars.bar(x + w, cal_vals, w, label=r"Calibrated Estimate $\hat{\theta}$", color="mediumseagreen", edgecolor="black")
-
-    ax_bars.axhline(0, color="black", linewidth=1)
-    ax_bars.set_xticks(x)
-    ax_bars.set_xticklabels(all_nodes, fontsize=11, fontweight="bold")
-    ax_bars.set_ylabel(f"Clock Offset relative to Alice ({unit_name})", fontsize=11)
-    ax_bars.set_title(f"(a) All Node Clocks vs. Alice Reference ({unit_name})\n[Alice = 0.0 {unit_name} Master Standard]", fontsize=11)
-    ax_bars.grid(True, alpha=0.3, axis="y")
-    ax_bars.legend(fontsize=9, loc="upper left")
-
-    # Annotate values on bars
-    for i, n in enumerate(all_nodes):
-        if n == "Alice":
-            continue
-        err_ps = (calibrated_skews[n] - true_skews[n]) * 1e12
-        ax_bars.text(x[i] + w, cal_vals[i] + (0.5 if cal_vals[i] >= 0 else -1.2),
-                     f"Err: {err_ps:+.2f} ps", ha="center", fontsize=8.5, fontweight="bold", color="darkgreen")
-
-    # Panel B: Pairwise Clock Differences for ALL Pairs (Including Alice)
-    all_pairs = [
-        ("Alice", "Bob"),
-        ("Alice", "Charlie"),
-        ("Alice", "Dave"),
-        ("Bob", "Charlie"),
-        ("Bob", "Dave"),
-        ("Charlie", "Dave"),
-    ]
-    pair_labels = [f"{p1}↔{p2}" for p1, p2 in all_pairs]
-    pair_true = []
-    pair_est = []
-    pair_errors_ps = []
-
-    for p1, p2 in all_pairs:
-        t1, t2 = true_skews[p1], true_skews[p2]
-        c1, c2 = calibrated_skews[p1], calibrated_skews[p2]
-        delta_true = (t2 - t1) * unit_scale
-        delta_est = (c2 - c1) * unit_scale
-        err_ps = ((c2 - c1) - (t2 - t1)) * 1e12
-
-        pair_true.append(delta_true)
-        pair_est.append(delta_est)
-        pair_errors_ps.append(err_ps)
-
-    y_pos = np.arange(len(pair_labels))
-    ax_pairs.barh(y_pos - 0.16, pair_true, 0.32, label="True Difference Δθ", color="cornflowerblue", edgecolor="black")
-    ax_pairs.barh(y_pos + 0.16, pair_est, 0.32, label="Estimated Difference Δθ̂", color="lightcoral", edgecolor="black")
-
-    ax_pairs.set_yticks(y_pos)
-    ax_pairs.set_yticklabels(pair_labels, fontsize=10, fontweight="bold")
-    ax_pairs.set_xlabel(f"Clock Time Difference ({unit_name})", fontsize=11)
-    ax_pairs.set_title("(b) Pairwise Clock Differences Across All 6 Node Pairs", fontsize=11)
-    ax_pairs.grid(True, alpha=0.3, axis="x")
-    ax_pairs.legend(fontsize=9, loc="lower right")
-
-    for i, (err, val) in enumerate(zip(pair_errors_ps, pair_est)):
-        ax_pairs.text(val + (0.3 if val >= 0 else -0.3), y_pos[i] + 0.16,
-                      f"δ: {err:+.2f} ps", va="center", ha="left" if val >= 0 else "right",
-                      fontsize=8.5, fontweight="bold")
-
-    # Panel C: Full 4x4 Pairwise Synchronization Error Matrix (ps)
-    error_matrix_ps = np.zeros((4, 4))
-    for i, n1 in enumerate(all_nodes):
-        for j, n2 in enumerate(all_nodes):
-            if i == j:
-                error_matrix_ps[i, j] = 0.0
-            else:
-                # Pairwise synchronization error |(c2 - c1) - (t2 - t1)| in ps
-                t_diff = true_skews[n2] - true_skews[n1]
-                c_diff = calibrated_skews[n2] - calibrated_skews[n1]
-                error_matrix_ps[i, j] = abs((c_diff - t_diff) * 1e12)
-
-    im = ax_mat.imshow(error_matrix_ps, cmap="YlGnBu", vmin=0.0, vmax=max(0.15, np.max(error_matrix_ps) * 1.2))
-
-    ax_mat.set_xticks(np.arange(4))
-    ax_mat.set_yticks(np.arange(4))
-    ax_mat.set_xticklabels(all_nodes, fontsize=11, fontweight="bold")
-    ax_mat.set_yticklabels(all_nodes, fontsize=11, fontweight="bold")
-    ax_mat.set_title(
-        f"(c) Pairwise Clock Synchronization Error Matrix |Δθ̂_ij - Δθ_ij| (in Picoseconds)\n"
-        f"Standard: {standard_name} | F_super = {F_super:.4f} | Bound: δt_theory = {theoretical_dt_ps:.3f} ps",
-        fontsize=11,
-    )
-
-    cbar = plt.colorbar(im, ax=ax_mat, orientation="vertical", pad=0.02, shrink=0.85)
-    cbar.set_label("Absolute Error (ps)", fontsize=10)
-
+    mat = np.array([[abs(((est[b] - est[a]) - (true[b] - true[a])) * 1e12) for b in nodes] for a in nodes])
+    im = ax_m.imshow(mat, cmap="YlGnBu", vmin=0.0, vmax=max(1e-3, mat.max() * 1.2))
+    ax_m.set_xticks(range(4))
+    ax_m.set_yticks(range(4))
+    ax_m.set_xticklabels(nodes)
+    ax_m.set_yticklabels(nodes)
+    ax_m.set_title(f"(c) Pairwise synchronisation error |Δθ̂ - Δθ| (ps) — {standard_name}, resource: {resource}, "
+                   f"F_super={f_super:.3f}")
+    plt.colorbar(im, ax=ax_m, pad=0.02, shrink=0.85).set_label("ps")
     for i in range(4):
         for j in range(4):
-            val = error_matrix_ps[i, j]
-            text_color = "white" if val > 0.08 else "black"
-            cell_text = f"{val:.3f} ps" if val > 0 else "0.000 ps\n(Self)"
-            ax_mat.text(j, i, cell_text, ha="center", va="center", color=text_color,
-                        fontsize=10.5, fontweight="bold")
-
-    fig2_path = cfg.data_figures_dir / "qcs_all_clocks_comparison.png"
-    plt.savefig(fig2_path, dpi=200, bbox_inches="tight")
-    print(f"Dedicated All-Clocks Comparison figure saved → {fig2_path}\n")
+            ax_m.text(j, i, f"{mat[i, j]:.3f}", ha="center", va="center",
+                      color="white" if mat[i, j] > 0.6 * mat.max() else "black", fontsize=10, fontweight="bold")
+    path = cfg.data_figures_dir / "qcs_all_clocks_comparison.png"
+    plt.savefig(path, dpi=200, bbox_inches="tight")
+    plt.close(fig)
+    print(f"Figure saved -> {path}\n")
 
 
 if __name__ == "__main__":

@@ -1,163 +1,214 @@
-"""Measurement observables, expectation values, and clock skew estimators."""
+"""Measurement observables, detection model, expectation values and clock-skew estimators."""
 
-from typing import Dict, Optional, Tuple, Union
+from typing import Dict, Iterable, List, Optional, Sequence, Tuple
+
 import numpy as np
 
-# Mapping of node names to classical bit index (and qubit index)
-NODE_INDEX_MAP = {
-    "Alice": 0,
-    "Bob": 1,
-    "Charlie": 2,
-    "Dave": 3,
-}
+from qcs_simulation.core.states import party_names, theoretical_amplitudes
 
-# Theoretical oscillation amplitudes for N=4 singlet protocol (Oujaa et al.)
-THEORETICAL_AMPLITUDES = {
-    "Bob": 1.0 / 3.0,
-    "Charlie": -2.0 / 3.0,
-    "Dave": -2.0 / 3.0,
-}
+# Backwards-compatible 4-party maps (Alice = qubit 0)
+NODE_INDEX_MAP = {name: i for i, name in enumerate(party_names(4))}
+THEORETICAL_AMPLITUDES = theoretical_amplitudes(4)
+
+
+def node_index_map(num_parties: int = 4) -> Dict[str, int]:
+    """Map party name -> qubit/clbit index for an N-party network."""
+    return {name: i for i, name in enumerate(party_names(num_parties))}
+
+
+def _amplitude(node: str) -> float:
+    """4-party default amplitude; for N != 4 callers must pass `amplitude` explicitly
+    (a name such as "Charlie" is Group II for N=4 but Group I for N=6)."""
+    if node not in THEORETICAL_AMPLITUDES:
+        raise KeyError(f"No default amplitude for {node!r}; pass amplitude= explicitly.")
+    return THEORETICAL_AMPLITUDES[node]
 
 
 def _get_bit_for_qubit(bitstring: str, qubit_idx: int) -> int:
-    """Extract bit value for a specific qubit index from a Qiskit bitstring.
+    """Bit of clbit `qubit_idx` in a Qiskit bitstring (highest index first)."""
+    cleaned = bitstring.replace(" ", "")
+    return int(cleaned[len(cleaned) - 1 - qubit_idx])
 
-    In Qiskit, bitstrings are ordered with the highest index first:
-    e.g. 'c[3] c[2] c[1] c[0]'.
 
-    Args:
-        bitstring: Space-separated or continuous classical bitstring.
-        qubit_idx: Index of the qubit/clbit of interest.
+# --- detection model ------------------------------------------------------------------
+
+def memory_to_bits(memory: Sequence[str], num_clbits: int) -> np.ndarray:
+    """Convert Aer per-shot memory strings into an int array of shape (shots, num_clbits)."""
+    arr = np.array([list(s.replace(" ", "")) for s in memory], dtype=np.int8)
+    return arr[:, ::-1][:, :num_clbits]  # column k == clbit k
+
+
+def apply_detection_model(
+    bits: np.ndarray,
+    nodes: Sequence[str],
+    index_map: Dict[str, int],
+    efficiencies: Optional[Dict[str, float]] = None,
+    dark_count_prob: float = 0.0,
+    readout_error: Optional[Tuple[float, float]] = None,
+    rng: Optional[np.random.Generator] = None,
+) -> Dict[str, Dict[str, np.ndarray]]:
+    """Per-shot heralding, dark counts and readout errors for each receiver.
+
+    For each node and each shot:
+        * the true signal is detected with probability eta_n (fibre x transduction x detector);
+        * a dark count occurs with probability p_dc and yields a uniformly random bit;
+        * if both happen the reported bit is chosen at random between them (double click);
+        * readout error flips 0->1 with P01 and 1->0 with P10 on detected signal bits.
+    A shot is *heralded* for node n if anything clicked. Expectations use heralded shots only.
 
     Returns:
-        int: Bit value (0 or 1).
+        {node: {"bits": int array, "heralded": bool array, "dark": bool array}}
     """
-    cleaned = bitstring.replace(" ", "")
-    pos = len(cleaned) - 1 - qubit_idx
-    return int(cleaned[pos])
+    rng = rng or np.random.default_rng()
+    shots = bits.shape[0]
+    out = {}
+    for node in nodes:
+        b = bits[:, index_map[node]].astype(np.int8).copy()
+        if readout_error is not None:
+            p01, p10 = readout_error
+            u = rng.random(shots)
+            flip = np.where(b == 0, u < p01, u < p10)
+            b = np.where(flip, 1 - b, b)
+        eta = 1.0 if efficiencies is None else float(efficiencies.get(node, 1.0))
+        signal = rng.random(shots) < eta
+        dark = rng.random(shots) < dark_count_prob
+        random_bits = rng.integers(0, 2, shots).astype(np.int8)
+        both = signal & dark
+        choose_dark = both & (rng.random(shots) < 0.5)
+        reported = np.where(signal & ~choose_dark, b, random_bits)
+        out[node] = {"bits": reported, "heralded": signal | dark, "dark": dark & ~(signal & ~choose_dark)}
+    return out
 
+
+def expectations_from_detections(
+    detections: Dict[str, Dict[str, np.ndarray]],
+) -> Dict[str, Tuple[float, float, int]]:
+    """<X_n> and standard error from heralded shots: {node: (mean, stderr, n_heralded)}."""
+    res = {}
+    for node, d in detections.items():
+        vals = 1 - 2 * d["bits"][d["heralded"]].astype(float)
+        m = vals.size
+        if m == 0:
+            res[node] = (0.0, 1.0, 0)
+            continue
+        mean = float(vals.mean())
+        res[node] = (mean, float(np.sqrt(max(1e-12, 1 - mean**2) / m)), int(m))
+    return res
+
+
+# --- counts-based estimators (ideal detection) ---------------------------------------------
 
 def compute_node_expectations_from_counts(
     counts: Dict[str, int],
-    nodes: Tuple[str, ...] = ("Bob", "Charlie", "Dave"),
+    nodes: Iterable[str] = ("Bob", "Charlie", "Dave"),
     effective_shots: Optional[Dict[str, int]] = None,
+    index_map: Optional[Dict[str, int]] = None,
 ) -> Dict[str, Tuple[float, float]]:
-    """Compute single-qubit expectation values <X_i> and standard errors from shot counts.
+    """<X_i> and standard error from counts (bit 0 -> +1, bit 1 -> -1).
 
-    Eigenvalue convention:
-        bit 0 -> eigenvalue +1
-        bit 1 -> eigenvalue -1
-
-    Args:
-        counts: Qiskit Aer measurement counts dict (e.g. {'0010': 450, ...}).
-        nodes: Tuple of node names to evaluate.
-        effective_shots: Optional dictionary of effective heralded shot counts per node
-            accounting for distance-dependent fiber attenuation and detector efficiency.
-
-    Returns:
-        Dict mapping node name to (mean_expectation, standard_error).
+    `effective_shots` is kept for backwards compatibility only; realistic loss is handled
+    per-shot by `apply_detection_model`.
     """
-    total_shots = sum(counts.values())
-    if total_shots == 0:
+    index_map = index_map or NODE_INDEX_MAP
+    total = sum(counts.values())
+    if total == 0:
         return {node: (0.0, 0.0) for node in nodes}
-
     results = {}
     for node in nodes:
-        qubit_idx = NODE_INDEX_MAP[node]
-        weighted_sum = 0
-        for bitstring, count in counts.items():
-            bit = _get_bit_for_qubit(bitstring, qubit_idx)
-            val = 1 if bit == 0 else -1
-            weighted_sum += val * count
-
-        exp_val = weighted_sum / total_shots
-        # Variance = 1 - <X>^2 for Pauli eigenvalues ±1
-        variance = max(0.0, 1.0 - exp_val**2)
-        shots_for_err = effective_shots.get(node, total_shots) if effective_shots else total_shots
-        shots_for_err = max(1, shots_for_err)
-        std_err = np.sqrt(variance / shots_for_err)
-        results[node] = (float(exp_val), float(std_err))
-
+        q = index_map[node]
+        s = sum((1 if _get_bit_for_qubit(bs, q) == 0 else -1) * c for bs, c in counts.items())
+        mean = s / total
+        n_err = max(1, (effective_shots or {}).get(node, total))
+        results[node] = (float(mean), float(np.sqrt(max(0.0, 1.0 - mean**2) / n_err)))
     return results
 
 
 def compute_correlations_from_counts(
     counts: Dict[str, int],
     node_pairs: Tuple[Tuple[str, str], ...] = (("Bob", "Charlie"), ("Bob", "Dave"), ("Charlie", "Dave")),
+    index_map: Optional[Dict[str, int]] = None,
 ) -> Dict[str, float]:
-    """Compute two-qubit correlation expectation values <X_i X_j> from counts.
-
-    Args:
-        counts: Qiskit Aer measurement counts dict.
-        node_pairs: Tuple of node pairs (node_i, node_j) to compute.
-
-    Returns:
-        Dict[str, float]: Mapping of 'NodeA_NodeB' to expectation value <X_i X_j>.
-    """
-    total_shots = sum(counts.values())
-    if total_shots == 0:
-        return {f"{n1}_{n2}": 0.0 for n1, n2 in node_pairs}
-
-    correlations = {}
-    for n1, n2 in node_pairs:
-        q1 = NODE_INDEX_MAP[n1]
-        q2 = NODE_INDEX_MAP[n2]
-        weighted_sum = 0
-        for bitstring, count in counts.items():
-            b1 = _get_bit_for_qubit(bitstring, q1)
-            b2 = _get_bit_for_qubit(bitstring, q2)
-            val1 = 1 if b1 == 0 else -1
-            val2 = 1 if b2 == 0 else -1
-            weighted_sum += (val1 * val2) * count
-
-        correlations[f"{n1}_{n2}"] = float(weighted_sum / total_shots)
-
-    return correlations
+    """Two-qubit correlations <X_i X_j> from counts."""
+    index_map = index_map or NODE_INDEX_MAP
+    total = sum(counts.values())
+    if total == 0:
+        return {f"{a}_{b}": 0.0 for a, b in node_pairs}
+    out = {}
+    for a, b in node_pairs:
+        qa, qb = index_map[a], index_map[b]
+        s = 0
+        for bs, c in counts.items():
+            va = 1 if _get_bit_for_qubit(bs, qa) == 0 else -1
+            vb = 1 if _get_bit_for_qubit(bs, qb) == 0 else -1
+            s += va * vb * c
+        out[f"{a}_{b}"] = float(s / total)
+    return out
 
 
-def estimate_phase_from_expectation(
-    exp_val: float,
-    amplitude: float = 1.0 / 3.0,
-) -> float:
-    """Invert single-qubit expectation value <X> = A * cos(phi) to estimate phase phi.
-
-    Bounds the argument into [-1, 1] to avoid numerical domain errors.
-
-    Args:
-        exp_val: Measured expectation value <X>.
-        amplitude: Expected oscillation amplitude A.
-
-    Returns:
-        float: Estimated phase in radians.
-    """
-    ratio = np.clip(exp_val / amplitude, -1.0, 1.0)
-    return float(np.arccos(ratio))
+def estimate_phase_from_expectation(exp_val: float, amplitude: float = 1.0 / 3.0) -> float:
+    """Invert <X> = A cos(phi) for phi in [0, pi]."""
+    return float(np.arccos(np.clip(exp_val / amplitude, -1.0, 1.0)))
 
 
-def compute_clock_offset_estimate(
-    phase_i: float,
-    phase_j: float,
-    omega: float = 1.0,
-) -> float:
-    """Compute relative clock skew estimate between node i and node j.
-
-    Formula:
-        Δt_ij = (phi_j - phi_i) / omega
-
-    Args:
-        phase_i: Estimated phase of node i (radians).
-        phase_j: Estimated phase of node j (radians).
-        omega: Angular frequency of the carrier standard (rad/s).
-
-    Returns:
-        float: Relative clock offset Δt_ij (seconds).
-
-    Raises:
-        ValueError: If omega is zero.
-    """
+def compute_clock_offset_estimate(phase_i: float, phase_j: float, omega: float = 1.0) -> float:
+    """Relative clock offset Delta t_ij = (phi_j - phi_i) / omega."""
     if omega == 0.0:
         raise ValueError("Angular frequency omega cannot be zero.")
     return float((phase_j - phase_i) / omega)
+
+
+# --- oscillation fitting ---------------------------------------------------------------
+
+def fit_cosine(
+    times: np.ndarray,
+    values: np.ndarray,
+    omega: float,
+    amplitude_guess: float,
+    phase_guess: float = 0.0,
+    fit_frequency: bool = False,
+    sigma: Optional[np.ndarray] = None,
+    signed_amplitude: bool = True,
+) -> Dict[str, float]:
+    """Shared fitting core: values ≈ A cos(w t - phi).
+
+    The phase is fitted *unbounded* starting at `phase_guess`; the amplitude sign is kept
+    fixed to the sign of `amplitude_guess` (if signed_amplitude) which removes the A -> -A,
+    phi -> phi + pi ambiguity.
+
+    Returns:
+        dict with amplitude, omega, phase (rad), phase_err, rmse, chi2_red (if sigma).
+    """
+    from scipy.optimize import curve_fit
+
+    t = np.asarray(times, dtype=float)
+    y = np.asarray(values, dtype=float)
+    a_lo, a_hi = (-1.5, 1.5)
+    if signed_amplitude:
+        a_lo, a_hi = ((1e-3, 1.5) if amplitude_guess > 0 else (-1.5, -1e-3))
+    # Time is centred to decorrelate phase from frequency when fitting frequency
+    if fit_frequency:
+        def model(tt, a, w, phi):
+            return a * np.cos(w * tt - phi)
+        p0 = [amplitude_guess, omega, phase_guess]
+        bounds = ([a_lo, 0.5 * omega, -np.inf], [a_hi, 1.5 * omega, np.inf])
+    else:
+        def model(tt, a, phi):
+            return a * np.cos(omega * tt - phi)
+        p0 = [amplitude_guess, phase_guess]
+        bounds = ([a_lo, -np.inf], [a_hi, np.inf])
+    popt, pcov = curve_fit(model, t, y, p0=p0, bounds=bounds, sigma=sigma,
+                           absolute_sigma=sigma is not None, maxfev=20000)
+    resid = y - model(t, *popt)
+    out = {
+        "amplitude": float(popt[0]),
+        "omega": float(popt[1]) if fit_frequency else float(omega),
+        "phase": float(popt[-1]),
+        "phase_err": float(np.sqrt(abs(pcov[-1, -1]))) if np.all(np.isfinite(pcov)) else float("nan"),
+        "rmse": float(np.sqrt(np.mean(resid**2))),
+    }
+    if sigma is not None:
+        out["chi2_red"] = float(np.sum((resid / sigma) ** 2) / max(1, t.size - len(popt)))
+    return out
 
 
 def extract_clock_skew_from_oscillation(
@@ -167,140 +218,87 @@ def extract_clock_skew_from_oscillation(
     node: str = "Bob",
     initial_phase_guess: float = 0.0,
     fit_frequency: bool = False,
+    sigma: Optional[np.ndarray] = None,
+    amplitude: Optional[float] = None,
 ) -> Dict[str, float]:
-    """Fit local expectation values f(t) = A * cos(omega * t - phi) and extract clock skew Δt = phi / omega.
+    """Fit <X_n>(t) = A cos(omega t - phi) and return the clock skew Delta t = phi / omega.
 
-    Preserves the correct sign of amplitude (+1/3 for Bob, -2/3 for Charlie/Dave)
-    to eliminate the +/- pi phase ambiguity. If fit_frequency is True, simultaneously
-    fits the local carrier frequency omega_local to estimate frequency detuning.
-
-    Args:
-        times: Array of precession durations (seconds).
-        exp_vals: Array of measured expectation values <X>.
-        omega: Nominal angular frequency (rad/s).
-        node: Node name ('Bob', 'Charlie', or 'Dave').
-        initial_phase_guess: Starting guess for phase parameter.
-        fit_frequency: Whether to fit local oscillator frequency alongside phase.
-
-    Returns:
-        Dict with 'fitted_amplitude', 'fitted_phase_rad', 'estimated_skew_s', 'rmse',
-        and optionally 'fitted_omega', 'delta_omega', 'fractional_offset'.
+    The amplitude sign is fixed by the node's group (+ for Group I, - for Group II), removing
+    the +/- pi ambiguity. The fitted phase is unwrapped to the 2*pi branch closest to
+    `initial_phase_guess` (a prior, e.g. from coarse classical synchronisation).
     """
-    from scipy.optimize import curve_fit
-
-    times = np.asarray(times, dtype=float)
-    exp_vals = np.asarray(exp_vals, dtype=float)
-    expected_amp = THEORETICAL_AMPLITUDES.get(node, 1.0 / 3.0)
-    # Wrap initial guess into [-pi, pi] to ensure it stays within fit bounds
-    wrapped_guess = float((initial_phase_guess + np.pi) % (2.0 * np.pi) - np.pi)
-
+    amp_guess = amplitude if amplitude is not None else _amplitude(node)
+    try:
+        fit = fit_cosine(times, exp_vals, omega, amp_guess, initial_phase_guess, fit_frequency, sigma)
+    except Exception as e:  # pragma: no cover - defensive
+        return {"node": node, "fitted_amplitude": amp_guess, "fitted_phase_rad": 0.0,
+                "estimated_skew_s": 0.0, "rmse": float(np.std(exp_vals)), "error": str(e)}
+    phi = fit["phase"]
+    phi += 2 * np.pi * round((initial_phase_guess - phi) / (2 * np.pi))
+    res = {
+        "node": node,
+        "fitted_amplitude": fit["amplitude"],
+        "fitted_phase_rad": float(phi),
+        "phase_err_rad": fit["phase_err"],
+        "estimated_skew_s": float(phi / fit["omega"]),
+        "skew_err_s": float(fit["phase_err"] / fit["omega"]),
+        "rmse": fit["rmse"],
+    }
     if fit_frequency:
-        def model_fn(t, A, w, phi):
-            return A * np.cos(w * t - phi)
+        res.update(fitted_omega=fit["omega"], delta_omega=fit["omega"] - omega,
+                   fractional_offset=(fit["omega"] - omega) / omega)
+    if "chi2_red" in fit:
+        res["chi2_red"] = fit["chi2_red"]
+    return res
 
-        if expected_amp > 0:
-            bounds = ([0.05, 0.5 * omega, -np.pi], [1.0, 1.5 * omega, np.pi])
-            p0 = [expected_amp, omega, wrapped_guess]
-        else:
-            bounds = ([-1.0, 0.5 * omega, -np.pi], [-0.05, 1.5 * omega, np.pi])
-            p0 = [expected_amp, omega, wrapped_guess]
 
-        try:
-            popt, _ = curve_fit(model_fn, times, exp_vals, p0=p0, bounds=bounds, maxfev=10000)
-            fit_amp, fit_omega, fit_phi = float(popt[0]), float(popt[1]), float(popt[2])
-            fitted_curve = model_fn(times, fit_amp, fit_omega, fit_phi)
-            rmse = float(np.sqrt(np.mean((exp_vals - fitted_curve) ** 2)))
-            cycle_k = round((initial_phase_guess - fit_phi) / (2.0 * np.pi))
-            unwrapped_phi = fit_phi + 2.0 * np.pi * cycle_k
-            estimated_skew = float(unwrapped_phi / fit_omega)
-            return {
-                "node": node,
-                "fitted_amplitude": fit_amp,
-                "fitted_omega": fit_omega,
-                "delta_omega": float(fit_omega - omega),
-                "fractional_offset": float((fit_omega - omega) / omega),
-                "fitted_phase_rad": fit_phi,
-                "estimated_skew_s": estimated_skew,
-                "rmse": rmse,
-            }
-        except Exception as e:
-            return {
-                "node": node,
-                "fitted_amplitude": expected_amp,
-                "fitted_omega": omega,
-                "delta_omega": 0.0,
-                "fractional_offset": 0.0,
-                "fitted_phase_rad": 0.0,
-                "estimated_skew_s": 0.0,
-                "rmse": float(np.std(exp_vals)),
-                "error": str(e),
-            }
-    else:
-        def model_fn(t, A, phi):
-            return A * np.cos(omega * t - phi)
-
-        if expected_amp > 0:
-            bounds = ([0.05, -np.pi], [1.0, np.pi])
-            p0 = [expected_amp, wrapped_guess]
-        else:
-            bounds = ([-1.0, -np.pi], [-0.05, np.pi])
-            p0 = [expected_amp, wrapped_guess]
-
-        try:
-            popt, _ = curve_fit(model_fn, times, exp_vals, p0=p0, bounds=bounds, maxfev=10000)
-            fit_amp, fit_phi = float(popt[0]), float(popt[1])
-            fitted_curve = model_fn(times, fit_amp, fit_phi)
-            rmse = float(np.sqrt(np.mean((exp_vals - fitted_curve) ** 2)))
-            cycle_k = round((initial_phase_guess - fit_phi) / (2.0 * np.pi))
-            unwrapped_phi = fit_phi + 2.0 * np.pi * cycle_k
-            estimated_skew = float(unwrapped_phi / omega)
-            return {
-                "node": node,
-                "fitted_amplitude": fit_amp,
-                "fitted_phase_rad": fit_phi,
-                "estimated_skew_s": estimated_skew,
-                "rmse": rmse,
-            }
-        except Exception as e:
-            return {
-                "node": node,
-                "fitted_amplitude": expected_amp,
-                "fitted_phase_rad": 0.0,
-                "estimated_skew_s": 0.0,
-                "rmse": float(np.std(exp_vals)),
-                "error": str(e),
-            }
-
+# --- multi-party unified signal ------------------------------------------------------
 
 def compute_normalized_qcs_signal(
-    expectations: Dict[str, Tuple[float, float]],
+    expectations: Dict[str, Tuple],
+    amplitudes: Optional[Dict[str, float]] = None,
 ) -> Tuple[float, float]:
-    """Compute the multi-party normalized QCS signal per Oujaa et al. Eq. (39).
+    """Oujaa et al. Eq. (39): f_bar = 1/(N-1) sum_n <X_n>/A_n = cos(omega t - 2 eps).
 
-    Formula:
-        f_bar(t) = 1/(N-1) * sum_{n=2}^N ( <X_n(t)> / A_n ) = cos(omega * t - 2*epsilon)
-
-    where N=4, A_Bob = +1/3, A_Charlie = -2/3, A_Dave = -2/3.
-
-    Args:
-        expectations: Dict mapping node names to (mean_val, std_err).
-
-    Returns:
-        Tuple[float, float]: (normalized_mean, combined_std_err).
+    Error assumes independent receivers; use `normalized_signal_from_detections` for the
+    covariance-correct error from shared shots.
     """
-    scaled_vals = []
-    variance_terms = []
-    parties = [p for p in ["Bob", "Charlie", "Dave"] if p in expectations]
-    num_parties = len(parties)
-    if num_parties == 0:
+    amplitudes = amplitudes or THEORETICAL_AMPLITUDES
+    parties = [p for p in amplitudes if p in expectations]
+    if not parties:
         return 0.0, 0.0
+    scaled = [expectations[p][0] / amplitudes[p] for p in parties]
+    var = [(expectations[p][1] / abs(amplitudes[p])) ** 2 for p in parties]
+    return float(np.mean(scaled)), float(np.sqrt(np.sum(var)) / len(parties))
 
-    for p in parties:
-        mean, err = expectations[p]
-        amp = THEORETICAL_AMPLITUDES[p]
-        scaled_vals.append(mean / amp)
-        variance_terms.append((err / abs(amp)) ** 2)
 
-    norm_mean = float(np.mean(scaled_vals))
-    norm_err = float(np.sqrt(np.sum(variance_terms)) / num_parties)
-    return norm_mean, norm_err
+def normalized_signal_from_detections(
+    detections: Dict[str, Dict[str, np.ndarray]],
+    amplitudes: Dict[str, float],
+) -> Tuple[float, float]:
+    """Eq. (39) with a covariance-correct standard error.
+
+    Receivers measure halves of the *same* entangled copies, so their outcomes are
+    correlated (<X_i X_j> != <X_i><X_j>). The error is obtained from the per-shot
+    estimator of the mean of X_n / A_n over nodes, using the sample covariance of the
+    heralded shots (missing nodes in a shot are handled by per-node means).
+    """
+    nodes = [n for n in amplitudes if n in detections]
+    k = len(nodes)
+    means, n_h = [], []
+    for n in nodes:
+        d = detections[n]
+        v = (1 - 2 * d["bits"][d["heralded"]].astype(float)) / amplitudes[n]
+        means.append(v.mean() if v.size else 0.0)
+        n_h.append(max(1, v.size))
+    cov = np.zeros((k, k))
+    for i, a in enumerate(nodes):
+        for j, b in enumerate(nodes):
+            both = detections[a]["heralded"] & detections[b]["heralded"]
+            if both.sum() < 2:
+                continue
+            va = (1 - 2 * detections[a]["bits"][both].astype(float)) / amplitudes[a]
+            vb = (1 - 2 * detections[b]["bits"][both].astype(float)) / amplitudes[b]
+            c = np.mean((va - va.mean()) * (vb - vb.mean()))
+            cov[i, j] = c * both.sum() / (n_h[i] * n_h[j])  # covariance of the two means
+    return float(np.mean(means)), float(np.sqrt(max(0.0, cov.sum())) / k)
