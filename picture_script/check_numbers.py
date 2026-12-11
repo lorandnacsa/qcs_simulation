@@ -55,6 +55,7 @@ def master_seed(seed):
 
 
 def save(rows, name):
+    """A sorok mentése a picture_script/data/`name` CSV-be; a DataFrame-et adja vissza."""
     DATA.mkdir(exist_ok=True)
     df = pd.DataFrame(rows)
     df.to_csv(DATA / name, index=False)
@@ -65,6 +66,7 @@ def save(rows, name):
 # --------------------------------------------------------------------------- 6. fejezet
 
 def ch6_readout():
+    """6.2: láthatóság 20 seeden a "readout" és az "all_1q" zajbeállítással (run_noise_study)."""
     import qcs_simulation.experiments.run_noise_study as NS
     rows = []
     for s in SEEDS20:
@@ -84,6 +86,7 @@ def ch6_readout():
 
 
 def ch6_distance():
+    """6.3: a make_figures.run_fiber_distance 12 seeden, ideiglenes könyvtárba futtatva (V(L), fázis)."""
     rows = []
     for s in SEEDS12:
         with master_seed(s), tempfile.TemporaryDirectory() as tmp:
@@ -102,6 +105,7 @@ def ch6_distance():
 
 
 def ch6_network():
+    """6.4: óraeltolódás-hiba / δt 12 seeden, ideális és realisztikus csatornával (make_figures.run_network)."""
     rows = []
     for noise in ("ideal", "realistic"):
         for s in SEEDS12:
@@ -116,6 +120,7 @@ def ch6_network():
 # --------------------------------------------------------------------------- 7. fejezet
 
 def ch7prep():
+    """7.2.1-7.2.4: csak előkészítés (Preskill-sorsolások, memória, standardok, erőforrások)."""
     import qcs_simulation.experiments.run_realistic_network_campaign as K
     from qcs_simulation.core.preparation import prepare_supersinglet
     names = ["Alice"] + K.RECEIVERS
@@ -174,6 +179,11 @@ def ch7prep():
 
 
 def ch7cs():
+    """7.2.5: céziumórás követés 1e-12 drifttel, 3 random-walk jitter x 3 seed.
+
+    A tracking_allan_study forrását módosított jitterrel futtatja (tracking_cs), a drift
+    értékeket ideiglenesen átírja, majd visszaállítja.
+    """
     import qcs_simulation.experiments.run_realistic_network_campaign as K
     src = inspect.getsource(K.tracking_allan_study)
     assert '"jitter_std": 2e-12' in src, "a tracking_allan_study megváltozott"

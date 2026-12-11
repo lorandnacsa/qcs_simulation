@@ -53,17 +53,23 @@ def record(vid, claim, paper, sim, passed, note="", status=None):
 
 
 def receiver_means(bits, names=REC4):
+    """Receiver -> mean X-basis value <X_n> = mean(1 - 2 b) from a (shots, N) bit array."""
     return {r: float((1 - 2 * bits[:, k]).mean()) for k, r in enumerate(names, start=1)}
 
 
 def unified(bits, amps=AMPS4):
+    """Unified signal f_bar of Eq. (39): mean over shots and receivers of (1 - 2 b_n) / A_n."""
     names = list(amps)
     vals = np.stack([(1 - 2 * bits[:, k]) / amps[r] for k, r in enumerate(names, start=1)], axis=1)
     return vals.mean()
 
 
 def fit_receivers(times, state=None, phases=None, epsilon=0.0, shots=20000, seed=0):
-    vals = {r: [] for r in REC4}
+    """Simulate <X_n(t)> at each time and fit a cosine per receiver (N = 4, omega = 1).
+
+    Returns receiver -> fit dict from `extract_clock_skew_from_oscillation`.
+    """
+    vals ={r: [] for r in REC4}
     for i, t in enumerate(times):
         bits = simulate_qcs_shots([t], shots, state=state, seed=seed + i,
                                   receiver_phases=phases, epsilon=epsilon)
@@ -73,12 +79,15 @@ def fit_receivers(times, state=None, phases=None, epsilon=0.0, shots=20000, seed
 
 
 def wrap(x):
+    """Wrap an angle (rad) into [-pi, pi)."""
     return (x + np.pi) % (2 * np.pi) - np.pi
 
 
 # ------------------------------------------------------------------------------------------
 
 def v1_v2_v9(fig_ax):
+    """V1: supersinglet is a spin singlet; V2: amplitudes A_n (Eqs. 6, 8, Aer check);
+    V9: |A_n| -> 1/3 with N (plotted on `fig_ax`)."""
     worst = max(
         max(np.linalg.norm(j @ supersinglet_vector(n)) for j in __import__(
             "qcs_simulation.core.states", fromlist=["x"]).build_total_angular_momentum_operators(n))
@@ -116,6 +125,8 @@ def v1_v2_v9(fig_ax):
 
 
 def v3_v4(fig_ax, shots):
+    """V3: oscillation <X_n(t)> = A_n cos(wt) and unified signal (Eq. 39);
+    V4: phase shift 2 eps from infidelity (plotted on `fig_ax`)."""
     times = np.linspace(0, 2 * np.pi, 16, endpoint=False)
     fits = fit_receivers(times, shots=shots, seed=100)
     ok = all(abs(f["fitted_amplitude"] - AMPS4[r]) < 0.01 and abs(f["fitted_phase_rad"]) < 4 * f["phase_err_rad"] + 1e-3
@@ -151,6 +162,8 @@ def eq9_trials(fid, m, trials, seed, mixed=False):
 
 
 def v5_v6(fig_ax, trials):
+    """V5: Eq. (9) timing error vs copies M (fidelity floor, shot noise, incoherent noise);
+    V6: Cs-133 ~10 ps example. Error curves are plotted on `fig_ax`."""
     fids = [0.9, 0.99, 0.999, 1.0]
     ms = [10, 30, 100, 300, 1000, 3000, 10000]
     ratios, rows = [], []
@@ -194,6 +207,7 @@ def v5_v6(fig_ax, trials):
 
 
 def v7(fig_ax, shots):
+    """V7: Preskill phase bias with random local frames, unpurified vs purified resource."""
     rng = np.random.default_rng(DEFAULT_CONFIG.seed)
     times = np.linspace(0, 2 * np.pi, 12, endpoint=False)
     phases = {n: float(rng.uniform(-np.pi, np.pi)) for n in ["Alice"] + REC4}
@@ -223,6 +237,7 @@ def v7(fig_ax, shots):
 
 
 def v8(ax_link, ax_dist):
+    """V8a: BBPSSW in local frames with/without sector check; V8b/c: Ahmad Fig. 2a/2b distillation."""
     phis = np.linspace(0, np.pi, 61)
     f_no = [purify_link(phase_rotated_singlet(p), rounds=10, sector_check=False).fidelity for p in phis]
     f_yes = [purify_link(phase_rotated_singlet(p), rounds=10, sector_check=True).fidelity for p in phis]
@@ -255,7 +270,8 @@ def v8(ax_link, ax_dist):
 
 
 def main():
-    ap = argparse.ArgumentParser(description=__doc__.split("\n")[0])
+    """Run all checks, save the summary figure and CSV; return 1 if any check FAILs."""
+    ap =argparse.ArgumentParser(description=__doc__.split("\n")[0])
     ap.add_argument("--quick", action="store_true", help="fewer trials / shots")
     args = ap.parse_args()
     trials = 100 if args.quick else 300

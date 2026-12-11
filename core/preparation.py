@@ -77,6 +77,19 @@ class PreparationConfig:
 
 @dataclass
 class PreparedResource:
+    """Supersinglet resource produced by `prepare_supersinglet`.
+
+    Attributes:
+        rho: Final N-party density matrix after distillation (in the parties' local frames).
+        fidelity: Supersinglet fidelity of `rho`.
+        links: (i, j) -> purification result of each Bell-pair link.
+        distillation: The `DistillationResult` of the supersinglet distillation stage.
+        raw_pairs_per_supersinglet: Raw Bell pairs consumed per output supersinglet.
+        time_per_supersinglet_s: Expected production time of one supersinglet (s).
+        calibration_raw_pairs: Raw pairs spent on sector calibration (summed over links).
+        phases: Party -> local phase-convention offset used (rad).
+    """
+
     rho: np.ndarray
     fidelity: float
     links: Dict[Tuple[int, int], LinkPurificationResult]
@@ -87,6 +100,7 @@ class PreparedResource:
     phases: Dict[str, float]
 
     def summary(self) -> Dict[str, float]:
+        """Flat dict of the key figures of merit (fidelities, iterations, costs) for CSV output."""
         out = {
             "F_super": self.fidelity,
             "F_initial": self.distillation.fidelity_history[0],
@@ -103,6 +117,10 @@ class PreparedResource:
 
 
 def site_efficiency(length_km: float, p: FiberLinkNoiseParams) -> float:
+    """Heralding efficiency of one site: fibre transmission x transduction x detector.
+
+    A site at length 0 (the hub) has unit fibre transmission.
+    """
     eta_f = compute_fiber_transmission(length_km, p) if length_km > 0 else 1.0
     return eta_f * p.transduction_efficiency * p.detector_efficiency
 

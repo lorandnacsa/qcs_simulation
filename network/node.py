@@ -41,6 +41,7 @@ class QCSFeedForwardMessage(Message):
         self.emission_time_ps = int(emission_time_ps)
 
     def __repr__(self) -> str:
+        """Short representation showing the receiver and round."""
         return f"QCSFeedForwardMessage(receiver={self.receiver}, round={self.round_id})"
 
 
@@ -48,6 +49,12 @@ class QCSAliceNode(Node):
     """Master node (Alice): the reference clock; measures her qubit and broadcasts the bit."""
 
     def __init__(self, name: str, timeline: Timeline):
+        """Create Alice's node; `round_history` maps round_id -> measurement/broadcast record.
+
+        Args:
+            name: Node name (normally "Alice").
+            timeline: Shared SeQUeNCe Timeline.
+        """
         super().__init__(name, timeline)
         self.round_history: Dict[int, Dict] = {}
 
@@ -57,6 +64,10 @@ class QCSAliceNode(Node):
         self.timeline.schedule(Event(time=int(round(t_true_s * 1e12)), process=proc))
 
     def execute_measurement(self, round_id: int, t_true_s: float, receivers: List[str]) -> None:
+        """Timeline callback: record the measurement time and broadcast the round record.
+
+        The outcome is sent as None; the quantum outcomes are filled in later by the protocol.
+        """
         self.round_history[round_id] = {"t_meas_true_s": t_true_s, "t_meas_ps": self.timeline.now()}
         self.broadcast_feedforward(receivers, alice_outcome=None, round_id=round_id)
 
@@ -79,6 +90,14 @@ class QCSReceiverNode(Node):
         local_clock: Optional[LocalClock] = None,
         coherence_time_s: float = 0.1,
     ):
+        """Create a receiver with a one-slot memory array.
+
+        Args:
+            name: Node name.
+            timeline: Shared SeQUeNCe Timeline.
+            local_clock: The node's oscillator model (ideal clock if omitted).
+            coherence_time_s: Memory coherence time passed to SeQUeNCe (s).
+        """
         super().__init__(name, timeline)
         self.local_clock = local_clock or LocalClock()
         self.memory_array = MemoryArray(f"{name}_mem_array", timeline, num_memories=1)
@@ -88,6 +107,7 @@ class QCSReceiverNode(Node):
         self.on_measurement_callback = None
 
     def _rec(self, round_id: int) -> Dict:
+        """Per-round record dict for `round_id` (created empty on first access)."""
         return self.round_data.setdefault(round_id, {})
 
     def on_qubit_arrived(self, round_id: int) -> None:

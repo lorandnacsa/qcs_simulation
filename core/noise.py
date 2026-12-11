@@ -166,9 +166,11 @@ class QCSNoiseSpec:
     include_loss: bool = True
 
     def transit_error(self, node: str):
+        """Fibre-transit channel for `node`'s qubit (length from `fiber_lengths_km`, 0 if absent)."""
         return build_fiber_transit_error(self.fiber_lengths_km.get(node, 0.0), self.link_params)
 
     def dwell_error(self, node: str):
+        """Memory-dwell (T1/T2) channel for `node` (wait from `wait_times_s`, 0 if absent)."""
         return build_memory_dwell_error(self.wait_times_s.get(node, 0.0), t1=self.t1, t2=self.t2)
 
     def efficiencies(self, nodes) -> Dict[str, float]:

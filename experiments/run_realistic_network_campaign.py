@@ -78,6 +78,7 @@ REALISTIC = dict(
 
 
 def prep_config(**over):
+    """PreparationConfig from the REALISTIC defaults, with keyword overrides applied."""
     p = dict(REALISTIC)
     p.update(over)
     return PreparationConfig(
@@ -90,6 +91,7 @@ def prep_config(**over):
 
 
 def random_phases(seed):
+    """Seeded uniform lab phase conventions in [-pi, pi) for Alice and every receiver."""
     rng = np.random.default_rng(seed)
     return {n: float(rng.uniform(-np.pi, np.pi)) for n in ["Alice"] + RECEIVERS}
 
@@ -228,6 +230,8 @@ def study_distance(out_raw, out_fig, quick):
 
 
 def study_standards(out_raw, out_fig, quick):
+    """Timing error and visibility vs copies M for 10 MHz / Cs-133 / Sr-87 (Sr also at 1 fs
+    jitter), plus the probability that a 1 ns classical prior resolves the 2pi ambiguity."""
     print("\n=== CLOCK STANDARD STUDY (baseline 10/20/15 km network) ===")
     prep = prepare_supersinglet(BASE_LENGTHS, random_phases(12), prep_config())
     print(f"  prepared F_super = {prep.fidelity:.4f}")
@@ -270,6 +274,7 @@ def study_standards(out_raw, out_fig, quick):
 
 
 def study_memory(out_raw, out_fig, quick):
+    """F_super vs memory T2 and multiplexing (preparation only), with a perfect-memory reference."""
     print("\n=== MEMORY / MULTIPLEXING STUDY (preparation only, 10/20/15 km) ===")
     t2s = [0.01, 0.1, 1.0, 10.0]
     muxes = [1, 1e2, 1e4, 1e6, 1e8] if not quick else [1, 1e4, 1e8]
@@ -299,6 +304,7 @@ def study_memory(out_raw, out_fig, quick):
 
 
 def study_preskill(out_raw, out_fig, quick):
+    """Timing bias of unpurified vs purified resources over random lab phase conventions (Cs-133)."""
     print("\n=== PRESKILL STUDY: unpurified vs purified over random lab phase conventions (Cs-133) ===")
     draws = 12 if not quick else 4
     shots, steps = (2000, 12) if not quick else (1000, 10)
@@ -454,7 +460,8 @@ def tracking_allan_study(cfg=None, shots=1500, num_epochs=40, epoch_interval_s=5
 
 
 def main():
-    ap = argparse.ArgumentParser(description="Realistic-network test of Oujaa et al.")
+    """Run the study selected with --study (default: all) and write CSVs/figures to data/."""
+    ap =argparse.ArgumentParser(description="Realistic-network test of Oujaa et al.")
     ap.add_argument("--study", default="all", choices=["distance", "standards", "memory", "preskill", "tracking", "all"])
     ap.add_argument("--quick", action="store_true")
     args = ap.parse_args()

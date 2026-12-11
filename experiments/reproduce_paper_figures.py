@@ -57,21 +57,26 @@ CHECKS = []
 
 
 def check(name, ok, detail):
+    """Record a paper check in CHECKS and print PASS/FAIL with `detail`."""
     CHECKS.append((name, bool(ok), detail))
     print(f"  [{'PASS' if ok else 'FAIL'}] {name}: {detail}")
 
 
 def xx(rho, n, q=0):
+    """<X_0 X_q> of an n-qubit state (q = 0 gives <X_0 X_1>)."""
     return float(np.real(np.trace(rho @ single_qubit_operator(X, q, n) @ single_qubit_operator(X, 0 if q else 1, n))))
 
 
 def corr(rho, op, a, b, n):
+    """Two-point correlator Tr(rho op_a op_b) of an n-qubit state."""
     return float(np.real(np.trace(rho @ single_qubit_operator(op, a, n) @ single_qubit_operator(op, b, n))))
 
 
 # ------------------------------------------------------------------------- Oujaa Fig. 3
 
 def oujaa_fig3(raw, figs):
+    """Oujaa Fig. 3: (a) BBPSSW with Preskill phase |phi|, (b) supersinglet distillation of the
+    10-round output. Writes paper_oujaa_fig3.png to `figs` and .csv to `raw`."""
     print("\n=== Oujaa Fig. 3: BBPSSW with the Preskill phase, then supersinglet distillation ===")
     phis = {"pi/8": np.pi / 8, "pi/4": np.pi / 4, "pi/2": np.pi / 2, "pi": np.pi}
     rows, links = [], {}
@@ -112,6 +117,7 @@ def oujaa_fig3(raw, figs):
 # ------------------------------------------------------------------------- Oujaa Fig. 5
 
 def dephase(rho, p, n):
+    """Apply the dephasing channel rho -> (1-p) rho + p Z rho Z to each of n qubits (Eq. 76)."""
     for q in range(n):
         zq = single_qubit_operator(Z, q, n)
         rho = (1 - p) * rho + p * zq @ rho @ zq
@@ -119,6 +125,8 @@ def dephase(rho, p, n):
 
 
 def oujaa_fig5(raw, figs):
+    """Oujaa Fig. 5: A_n(p) = (1-2p)^2 A_n under dephasing, N = 2, 4, 6, 8.
+    Writes paper_oujaa_fig5.png to `figs` and .csv to `raw`."""
     print("\n=== Oujaa Fig. 5: amplitudes A_n = Tr(rho X_1 X_n) under dephasing (Eq. 76) ===")
     ps = np.linspace(0, 0.5, 11)
     rows = []
@@ -188,6 +196,8 @@ def homogeneous_singlet(n, seed=0, starts=40):
 
 
 def oujaa_eq65(raw):
+    """Oujaa Eq. 65: homogeneous singlet has <Z1Zn> = <X1Xn> = -1/(N-1), N = 4, 6.
+    Writes paper_oujaa_eq65.csv to `raw`."""
     print("\n=== Oujaa Eq. 65: homogeneous singlet amplitudes -1/(N-1) ===")
     rows = []
     for n in (4, 6):
@@ -207,6 +217,7 @@ def oujaa_eq65(raw):
 # ------------------------------------------------------------------------- Ahmad Figs. 2, 3
 
 def threshold_state(n, delta):
+    """Ahmad Eq. 47: (1 - delta) Pi_0 / A(N,0) + delta |S_N><S_N| (delta = 0 is the threshold)."""
     pi0 = spin_zero_projector(n)
     s = supersinglet_vector(n)
     a = int(round(np.real(np.trace(pi0))))
@@ -214,6 +225,8 @@ def threshold_state(n, delta):
 
 
 def ahmad_fig2(raw, figs):
+    """Ahmad Fig. 2a-d (N = 4): ideal, Werner, threshold and modified-GHZ starts.
+    Writes paper_ahmad_fig2.png to `figs` and .csv to `raw`."""
     print("\n=== Ahmad Fig. 2 (N = 4) ===")
     rows = []
     rho3 = initial_symmetrised_state({k: P_SINGLET for k in cross_group_links(4)})
@@ -259,6 +272,8 @@ def ahmad_fig2(raw, figs):
 
 
 def ahmad_fig3(raw, figs):
+    """Ahmad Fig. 3a-c (N = 6, plus N = 8 extension) with the spin-zero truncation, and a
+    check that the truncation equals the full N = 6 map. Writes paper_ahmad_fig3.png/.csv."""
     print("\n=== Ahmad Fig. 3 (N = 6, Appendix E truncation; N = 8 as an extension) ===")
     rows = []
     fig, ax = plt.subplots(1, 3, figsize=(16, 4.3))
@@ -300,7 +315,8 @@ def ahmad_fig3(raw, figs):
 
 
 def main():
-    cfg = DEFAULT_CONFIG
+    """Run every reproduction, save paper_figure_checks.csv; exit with status 1 if any check fails."""
+    cfg =DEFAULT_CONFIG
     cfg.ensure_directories()
     raw, figs = cfg.data_raw_dir, cfg.data_figures_dir
     oujaa_fig3(raw, figs)

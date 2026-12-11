@@ -35,6 +35,7 @@ P_SINGLET = np.outer(PSI_MINUS, PSI_MINUS.conj())
 
 
 def _op_on(op: np.ndarray, qubit: int, n: int) -> np.ndarray:
+    """Embed a 2x2 operator on `qubit` (little-endian) into the n-qubit space."""
     out = np.array([[1.0 + 0j]])
     for q in reversed(range(n)):
         out = np.kron(out, op if q == qubit else _I2)
@@ -42,6 +43,7 @@ def _op_on(op: np.ndarray, qubit: int, n: int) -> np.ndarray:
 
 
 def _cnot(control: int, target: int, n: int) -> np.ndarray:
+    """2^n x 2^n CNOT unitary on n qubits (little-endian bit order)."""
     dim = 2 ** n
     u = np.zeros((dim, dim), dtype=complex)
     for b in range(dim):

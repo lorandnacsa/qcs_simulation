@@ -212,6 +212,7 @@ def run_network(noise, seed=1234, save=True):
 
 
 def runs():
+    """6. fejezet: a szál- és a hálózati szimuláció újrafuttatása -> picture_script/data."""
     DATA.mkdir(exist_ok=True)
     print("Száltávolság (run_noise_study.py --study distance):")
     run_fiber_distance()
@@ -373,6 +374,7 @@ def comma(ax, axis="both"):
 
 
 def logcomma(ax, axis="y"):
+    """Tizedesvessző logaritmikus tengelyen; a nagyon kis/nagy tízhatványok 10^k alakban."""
     def fmt(x, _):
         if x <= 0:
             return ""
@@ -385,6 +387,7 @@ def logcomma(ax, axis="y"):
 
 
 def mark(x):
+    """Egységes körjelölő fehér szegéllyel (az `x` argumentumot nem használja)."""
     return dict(marker="o", markeredgecolor="white", markeredgewidth=0.4)
 
 
@@ -425,7 +428,8 @@ def runs_comprehensive(n_seeds=21):
 # --------------------------------------------------------------------------- 7. fejezet és 5.8 ábrái
 
 def fig_comprehensive():
-    d = pd.read_csv(DATA / "thesis_comprehensive_runs.csv")
+    """fig:comprehensive (7.1) — a vevők jele és az eltolódás hibája a seedenkénti futásokban."""
+    d =pd.read_csv(DATA / "thesis_comprehensive_runs.csv")
     sig = pd.read_csv(DATA / "thesis_comprehensive_signal.csv")
     fig, ax = plt.subplots(1, 2, figsize=(FULL, 3.1), gridspec_kw={"width_ratios": [1, 1.45]})
     s = sig[sig["mode"] == "prepared"]
@@ -483,7 +487,8 @@ def fig_comprehensive():
 
 
 def fig_preskill():
-    d = pd.read_csv(RAW / "campaign_preskill.csv")
+    """fig:campaign_preskill (7.2.1) — torzítás purifikációval és anélkül a fáziskonvenció függvényében."""
+    d =pd.read_csv(RAW / "campaign_preskill.csv")
     fig, (ax, az) = plt.subplots(2, 1, figsize=(NARROW, 3.9), sharex=True,
                                  gridspec_kw={"height_ratios": [2, 1]})
     xs = np.linspace(-np.pi, np.pi, 100)
@@ -515,7 +520,8 @@ def fig_preskill():
 
 
 def fig_memory():
-    d = pd.read_csv(RAW / "campaign_memory.csv")
+    """fig:campaign_memory (7.2.2) — F_super a multiplexálás és a T2 függvényében."""
+    d =pd.read_csv(RAW / "campaign_memory.csv")
     fig, ax = plt.subplots(figsize=(NARROW, 2.8))
     ref = d[~np.isfinite(d.T2_s)].F_super.iloc[0]
     t2s = sorted(d[np.isfinite(d.T2_s)].T2_s.unique())
@@ -540,7 +546,8 @@ def fig_memory():
 
 
 def fig_distance():
-    d = pd.read_csv(RAW / "campaign_distance.csv")
+    """fig:campaign_distance (7.2.3) — F_super és az időzítési hiba a szálhossz függvényében."""
+    d =pd.read_csv(RAW / "campaign_distance.csv")
     fig, ax = plt.subplots(1, 2, figsize=(FULL, 2.8), gridspec_kw={"width_ratios": [1, 1.55]})
     ax[0].plot(d.L_km, d.F_super, color=DARK, **mark(DARK))
     for x, y, it in zip(d.L_km, d.F_super, d.distill_iterations):
@@ -568,7 +575,8 @@ def fig_distance():
 
 
 def fig_standards():
-    d = pd.read_csv(RAW / "campaign_standards.csv")
+    """fig:campaign_standards (7.2.4) — hiba/periódusidő és láthatóság az órastandardokra."""
+    d =pd.read_csv(RAW / "campaign_standards.csv")
     fig, ax = plt.subplots(1, 2, figsize=(FULL, 2.7))
     series = [("10MHz", 1e-13, BLUE, "10 MHz", "o"), ("Cs133", 1e-13, ORANGE, "Cs-133", "s"),
               ("Sr87", 1e-15, GREEN, "Sr-87, jitter 1 fs", "o"), ("Sr87", 1e-13, PURPLE, "Sr-87, jitter 100 fs", "o")]
@@ -589,7 +597,8 @@ def fig_standards():
 
 
 def fig_tracking():
-    a = pd.read_csv(RAW / "campaign_tracking_10MHz.csv")
+    """fig:campaign_tracking (7.2.5) — követés 10 MHz-en és céziumórán (check_ch7_cs_tracking.csv)."""
+    a =pd.read_csv(RAW / "campaign_tracking_10MHz.csv")
     c = pd.read_csv(RAW / "campaign_tracking_Cs133.csv")
     fig, ax = plt.subplots(1, 2, figsize=(FULL, 2.7))
     t = a.t_s * 1e3
@@ -616,7 +625,8 @@ def fig_tracking():
 
 
 def fig_paper():
-    f3 = pd.read_csv(RAW / "paper_oujaa_fig3.csv")
+    """5.8, a program ellenőrzése — Oujaa Fig. 3 és Ahmad Fig. 2-3 reprodukciója."""
+    f3 =pd.read_csv(RAW / "paper_oujaa_fig3.csv")
     f2 = pd.read_csv(RAW / "paper_ahmad_fig2.csv")
     g3 = pd.read_csv(RAW / "paper_ahmad_fig3.csv")
     fig = plt.figure(figsize=(FULL, 4.7))
@@ -657,6 +667,7 @@ CH7_FIGS = (fig_comprehensive, fig_preskill, fig_memory, fig_distance, fig_stand
 
 
 def figs():
+    """Minden ábra újrarajzolása a CSV-kből a fejezetenkénti stílussal -> picture_script/figures."""
     OUT.mkdir(exist_ok=True)
     for group, rc in ((CH6_FIGS, CH6_RC), (CH7_FIGS, CH7_RC)):
         for f in group:

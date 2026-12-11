@@ -65,7 +65,8 @@ DISTANCES = {"Bob": 10.0, "Charlie": 20.0, "Dave": 15.0}
 
 
 def parse_args() -> argparse.Namespace:
-    p = argparse.ArgumentParser(description="Comprehensive realistic QCS experiment")
+    """Parse the command-line options (clock standard, shots, resource mode, ...)."""
+    p =argparse.ArgumentParser(description="Comprehensive realistic QCS experiment")
     p.add_argument("--standard", choices=["cesium", "rf_10mhz", "strontium"], default="cesium",
                    help="Clock standard (default: %(default)s)")
     p.add_argument("--shots", type=int, default=4096, help="Copies per time step (default: %(default)s)")
@@ -216,6 +217,7 @@ def simulate(args, out_csv=None, verbose=True) -> dict:
 
 
 def main() -> None:
+    """Run the experiment, write qcs_comprehensive_experiment.csv and save the figures."""
     args = parse_args()
     cfg0 = get_physical_metrology_config()
     cfg0.ensure_directories()

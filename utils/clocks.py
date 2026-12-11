@@ -61,6 +61,11 @@ class LocalClock:
 
     # --- jitter process -------------------------------------------------------------
     def _draw_jitter(self, t_true: float) -> float:
+        """Draw one jitter sample (s) at true time `t_true`.
+
+        "white": independent N(0, jitter_std) per call. "random_walk": accumulates an
+        N(0, jitter_std^2 * dt) increment since the last call, so the jitter grows with time.
+        """
         if self.jitter_std <= 0.0:
             return 0.0
         if self.jitter_model == "white":
@@ -101,5 +106,6 @@ class LocalClock:
         return self.true_to_local_time(timeline_ps * 1e-12)
 
     def __repr__(self) -> str:
+        """Summary of offset, drift, jitter and jitter model."""
         return (f"LocalClock(offset={self.offset:.3e}s, drift={self.drift:.3e}, "
                 f"jitter={self.jitter_std:.3e}s, model={self.jitter_model})")

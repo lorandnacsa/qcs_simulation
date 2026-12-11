@@ -26,6 +26,12 @@ TimesLike = Union[float, Sequence[float], Dict[str, float]]
 
 
 def _resolve_times(times: TimesLike, receivers: List[str]) -> Dict[str, float]:
+    """Normalise a `times` argument to one precession time per receiver.
+
+    Accepts a scalar (same time for everyone), a dict keyed by receiver name (missing
+    receivers default to 0), or a sequence with 1, len(receivers) or len(receivers) + 1
+    entries (in the last case the first entry belongs to Alice and is dropped).
+    """
     if isinstance(times, dict):
         return {r: float(times.get(r, 0.0)) for r in receivers}
     if isinstance(times, (list, tuple, np.ndarray)):

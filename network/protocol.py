@@ -43,6 +43,11 @@ class QCSProtocol:
     """Runs QCS rounds over a star topology."""
 
     def __init__(self, topology: QCSTopology, shots_per_round: int = 1024, omega: float = 1.0):
+        """Args:
+            topology: Star network to run on.
+            shots_per_round: Circuit shots simulated per round.
+            omega: Qubit angular frequency used for the precession phase (rad/s).
+        """
         self.topology = topology
         self.timeline = topology.timeline
         self.shots_per_round = int(shots_per_round)

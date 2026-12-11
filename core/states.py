@@ -35,6 +35,7 @@ def _dicke_indices(qubits: List[int], k: int) -> List[int]:
 
 @lru_cache(maxsize=None)
 def _supersinglet_cached(num_parties: int) -> np.ndarray:
+    """Build |S_N> (Eq. 7) once per N; returns a read-only cached array (callers must copy)."""
     n_half = num_parties // 2
     group_1 = list(range(n_half))
     group_2 = list(range(n_half, num_parties))
@@ -113,6 +114,7 @@ def single_qubit_operator(op: np.ndarray, qubit: int, num_qubits: int) -> np.nda
 
 @lru_cache(maxsize=None)
 def _total_spin(num_qubits: int):
+    """Cached tuple (S_x, S_y, S_z) of total spin operators on `num_qubits` qubits."""
     ops = []
     for axis in ("x", "y", "z"):
         j_k = sum(0.5 * single_qubit_operator(_PAULI[axis], q, num_qubits) for q in range(num_qubits))

@@ -45,6 +45,11 @@ N_PARTIES = 4  # default network size (backwards compatibility)
 
 
 def num_qubits_of(rho: np.ndarray) -> int:
+    """Number of qubits n of a 2^n-dimensional state vector or density matrix.
+
+    Raises:
+        ValueError: If the dimension is not a power of 2.
+    """
     n = int(round(np.log2(np.asarray(rho).shape[0])))
     if 2 ** n != np.asarray(rho).shape[0]:
         raise ValueError("state dimension is not a power of 2")
@@ -123,6 +128,7 @@ def _to_superket(rho: np.ndarray, n: int) -> np.ndarray:
 
 
 def _from_superket(r: np.ndarray, n: int) -> np.ndarray:
+    """Inverse of `_to_superket`: tensor (4,)*n -> 2^n x 2^n little-endian density matrix."""
     t = r.reshape((2,) * (2 * n))  # (row0, col0, row1, col1, ...)
     rows = [2 * (n - 1 - q) for q in range(n)]  # row of party n-1 first
     cols = [2 * (n - 1 - q) + 1 for q in range(n)]
@@ -198,6 +204,11 @@ def permute_qubits(rho: np.ndarray, perm: Sequence[int]) -> np.ndarray:
 
 @lru_cache(maxsize=None)
 def _twirl_data(n: int):
+    """Cached data for `su2_twirl`: permutation index maps and the Gram pseudo-inverse.
+
+    Returns (idx, gram_pinv), where idx[i] is the index map of the i-th of the n! qubit
+    permutations and gram_pinv is the pseudo-inverse of the Gram matrix Tr(P_i^T P_j).
+    """
     perms = list(permutations(range(n)))
     idx = np.array([_perm_index(p) for p in perms])  # (n!, 2^n)
     gram = (idx[:, None, :] == idx[None, :, :]).sum(axis=2).astype(float)  # Tr(P_i^T P_j)
@@ -322,7 +333,8 @@ def spin_zero_basis(n: int) -> np.ndarray:
 
 
 def spin_zero_projector(n: int) -> np.ndarray:
-    b = spin_zero_basis(n)
+    """Projector Pi_0 onto the total-spin s = 0 sector of n qubits (2^n x 2^n)."""
+    b =spin_zero_basis(n)
     return b @ b.conj().T
 
 
@@ -335,6 +347,11 @@ class SpinZeroDistiller:
     """
 
     def __init__(self, n: int):
+        """Precompute the sector map G and the supersinglet vector for n parties.
+
+        Args:
+            n: Number of parties N (even).
+        """
         self.n = n
         self.basis = spin_zero_basis(n)
         a = self.basis.shape[1]
@@ -354,12 +371,18 @@ class SpinZeroDistiller:
         self.supersinglet = self.basis.conj().T @ supersinglet_vector(n)
 
     def to_sector(self, rho: np.ndarray) -> np.ndarray:
+        """Restrict a full 2^N x 2^N density matrix to the s = 0 sector (A x A)."""
         return self.basis.conj().T @ rho @ self.basis
 
     def from_sector(self, r: np.ndarray) -> np.ndarray:
+        """Embed an A x A sector matrix back into the full 2^N x 2^N space."""
         return self.basis @ r @ self.basis.conj().T
 
     def step(self, r: np.ndarray) -> Tuple[np.ndarray, float]:
+        """One recurrence step r -> G r^{(x)3} G^dagger / p_suc in the sector.
+
+        Returns (r', p_suc).
+        """
         g = self.g
         y = np.einsum("pijk,ix,jy,kz->pxyz", g, r, r, r, optimize=True)
         out = np.einsum("pxyz,qxyz->pq", y, g.conj(), optimize=True)
@@ -367,10 +390,16 @@ class SpinZeroDistiller:
         return (out / p if p > 0 else out), p
 
     def fidelity(self, r: np.ndarray) -> float:
+        """Supersinglet fidelity <S_N| r |S_N> of a sector matrix."""
         s = self.supersinglet
         return float(np.real(s.conj() @ r @ s))
 
     def run(self, r: np.ndarray, iterations: int) -> Tuple[List[float], List[float]]:
+        """Apply `step` `iterations` times.
+
+        Returns (fidelity_history, p_success_history); the fidelity history includes the
+        initial state, so it has one more entry than the success history.
+        """
         f, p_hist = [self.fidelity(r)], []
         for _ in range(iterations):
             r, p = self.step(r)
@@ -383,6 +412,18 @@ class SpinZeroDistiller:
 
 @dataclass
 class DistillationResult:
+    """Output of `distill_supersinglet` (values refer to the selected iteration).
+
+    Attributes:
+        rho: Distilled density matrix.
+        fidelity: Supersinglet fidelity of `rho`.
+        best_iteration: Index of the selected iteration (0 = initial state).
+        fidelity_history: Fidelity after every iteration, starting with the initial state.
+        p_success_history: Post-selection success probability of every step.
+        copies_per_output: Expected number of initial copies consumed per output state.
+        time_per_output_s: Expected production time of one output state (s).
+    """
+
     rho: np.ndarray
     fidelity: float
     best_iteration: int

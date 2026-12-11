@@ -22,6 +22,16 @@ class QCSTopology:
     """Star topology: nodes, channels, timeline and configuration."""
 
     def __init__(self, timeline, alice, receivers, quantum_channels, classical_channels, config):
+        """Store the built network (use `build_qcs_star_topology` to construct one).
+
+        Args:
+            timeline: Shared SeQUeNCe Timeline.
+            alice: The hub node (QCSAliceNode).
+            receivers: Receiver name -> QCSReceiverNode.
+            quantum_channels: Receiver name -> Alice-receiver quantum channel.
+            classical_channels: Receiver name -> Alice-receiver classical channel.
+            config: QCSConfig used to build the network.
+        """
         self.timeline = timeline
         self.alice = alice
         self.receivers: Dict[str, QCSReceiverNode] = receivers
@@ -31,15 +41,18 @@ class QCSTopology:
 
     @property
     def nodes(self) -> Dict[str, object]:
+        """All nodes by name, Alice first."""
         res = {"Alice": self.alice}
         res.update(self.receivers)
         return res
 
     @property
     def num_parties(self) -> int:
+        """Number of parties N (Alice plus receivers)."""
         return 1 + len(self.receivers)
 
     def link_length_km(self, receiver: str) -> float:
+        """Fibre length of the Alice-`receiver` quantum channel (km)."""
         return self.quantum_channels[receiver].distance / 1000.0
 
 
